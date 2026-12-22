@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang=en><meta charset=utf-8><title>Second Monitor</title>
+<meta name=viewport content="width=device-width">
+<link rel=icon href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='3' y='6' width='26' height='17' rx='3' fill='%23f0a35e'/><rect x='11' y='25' width='10' height='2.5' rx='1.2' fill='%23f0a35e'/></svg>">
+<style>
+:root{--ink:#f3efe9;--soft:#a79f94;--warm:#f0a35e;--card:#1d1a17;--line:#38322c}
+html,body{margin:0;height:100%;background:#0d0c0b;color:var(--ink);overflow:hidden;
+font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+body.on{background:#000}
+body.quiet{cursor:none}
+[hidden]{display:none!important}
+#stage{position:absolute;overflow:hidden}
+#c{display:block;width:100%;height:100%}
+#cur{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;pointer-events:none}
+#card{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px}
+#card h1{font:600 30px/1.2 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;margin:0 0 10px;text-wrap:balance}
+#card p{color:var(--soft);margin:0 auto;max-width:44ch;text-wrap:pretty}
+#code{font:600 88px/1 ui-monospace,Consolas,Menlo,monospace;letter-spacing:.12em;margin:26px 0 26px .12em;color:var(--warm)}
+#bar{position:fixed;left:50%;bottom:28px;translate:-50% 0;display:flex;gap:4px;align-items:center;
+background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px;transition:opacity .2s,translate .2s;white-space:nowrap}
+body.quiet #bar{opacity:0;translate:-50% 8px;pointer-events:none}
+button{font:inherit;color:inherit;background:none;border:0;border-radius:8px;height:36px;padding:0 14px;cursor:pointer}
+button:hover{background:#2c2722}
+button:active{background:#38322c}
+button:focus-visible{outline:2px solid var(--warm);outline-offset:-2px}
+button:disabled{opacity:.35;cursor:default}
+#full{background:var(--warm);color:#20150a;font-weight:600}
+#full:hover{background:#f7b475}
+#looks{min-width:92px;text-align:center;font-variant-numeric:tabular-nums;color:var(--soft)}
+.gap{width:1px;height:20px;background:var(--line);margin:0 4px}
+#stats{position:fixed;right:14px;top:14px;background:var(--card);border:1px solid var(--line);border-radius:10px;
+padding:10px 14px;font-size:13px;display:grid;grid-template-columns:auto auto;gap:2px 18px;pointer-events:none;
+font-variant-numeric:tabular-nums}
+#stats span:nth-child(odd){color:var(--soft)}
+#stats span:nth-child(even){text-align:right}
+#toast{position:fixed;left:50%;top:24px;translate:-50% 0;background:var(--card);border:1px solid var(--line);
+border-radius:10px;padding:8px 16px}
+@media (prefers-reduced-motion:reduce){#bar{transition:none}}
+</style>
+<div id=stage hidden><canvas id=c></canvas><img id=cur alt="" hidden></div>
+<main id=card><div><h1 id=title>Finding your Mac</h1><div id=code hidden></div><p id=text></p></div></main>
+<div id=toast role=status hidden></div>
+<div id=stats hidden></div>
+<div id=bar hidden>
+<button id=full>Fill the screen</button><span class=gap></span>
+<button id=less aria-label="Larger text, less space" title="Larger text">A+</button><span id=looks></span>
+<button id=more aria-label="Smaller text, more space" title="More space">A−</button><span class=gap></span>
+<button id=stat>Statistics</button></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('c'), cur = $('cur');
+const ctx = canvas.getContext('2d', {alpha: false, desynchronized: true});
+const SCALES = [1, 1.25, 1.5, 1.75, 2, 2.5];
+let ws, dec, codec = '', W = 0, H = 0, T = 64, cols = 0, scr = null, over = false, tries = 0;
+let newest = new Uint32Array(0);         // for each square, the last message that covers it
+let waiting = new Map();                 // video pictures being decoded: id -> rects
+let round = 0;                           // grows when the picture starts over
+const number = +new URLSearchParams(location.search).get('screen') || 1;  // several windows, several screens
+let hz = 60, canVideo = false, quietAt = 0, sentView = '';
+
+// ---- words
+function say(title, text, code) {
+  $('title').textContent = title; $('text').textContent = text || '';
+  $('code').hidden = !code; $('code').textContent = code || '';
+  $('card').hidden = false; $('stage').hidden = true; $('bar').hidden = true;
+  document.body.classList.remove('on', 'quiet');
+}
+function toast(text) { $('toast').textContent = text || ''; $('toast').hidden = !text; }
+
+// ---- size: the part of this display we can fill, in real pixels
+function view() {
+  const r = devicePixelRatio;
+  return {w: Math.max(640, Math.round(innerWidth * r)), h: Math.max(360, Math.round(innerHeight * r)),
+    sw: screen.width, sh: screen.height, dpr: Math.max(1, Math.round(r * 100) / 100), hz: Math.round(hz)};
+}
+function place() {
+  if (!W) return;
+  const r = devicePixelRatio, k = Math.min(innerWidth * r / W, innerHeight * r / H);
+  const s = Math.abs(k - 1) < .004 ? 1 : k;   // one to one when it fits
+  const st = $('stage').style, w = W * s / r, h = H * s / r;
+  st.width = w + 'px'; st.height = h + 'px';
+  st.left = Math.max(0, Math.round((innerWidth - w) / 2 * r) / r) + 'px';
+  st.top = Math.max(0, Math.round((innerHeight - h) / 2 * r) / r) + 'px';
+  canvas.style.imageRendering = s === 1 ? 'pixelated' : 'auto';
+  pointer.k = s / r; pointer.draw();
+}
+let sizing = 0;
+addEventListener('resize', () => {
+  place(); clearTimeout(sizing);
+  sizing = setTimeout(() => {
+    if (document.hidden || innerWidth < 200 || innerHeight < 120) return;  // minimised
+    const v = view(), s = JSON.stringify(v);
+    if (scr && s !== sentView) { sentView = s; send({t: 'view', ...v, name: name(), video: canVideo}); }
+  }, 400);
+});
+
+// ---- pointer
+const pointer = {x: 0, y: 0, on: false, hx: 0, hy: 0, w: 0, h: 0, k: 1,
+  draw() {
+    cur.hidden = !this.on || !this.w;
+    if (cur.hidden) return;
+    cur.style.width = this.w * this.k + 'px'; cur.style.height = this.h * this.k + 'px';
+    cur.style.transform = `translate(${(this.x * W - this.hx) * this.k}px,${(this.y * H - this.hy) * this.k}px)`;
+  }};
+
+// ---- picture
+function begin(m) {
+  round++;
+  scr = m; W = m.w; H = m.h; T = m.tile; cols = Math.ceil(W / T);
+  canvas.width = W; canvas.height = H;
+  newest = new Uint32Array(cols * Math.ceil(H / T));
+  waiting.clear(); closeDecoder(); codec = '';
+  pointer.on = false;
+  $('card').hidden = true; $('stage').hidden = false; $('bar').hidden = false;
+  document.body.classList.add('on');
+  $('looks').textContent = m.pw + ' × ' + m.ph;
+  $('more').disabled = m.scale <= SCALES[0]; $('less').disabled = m.scale >= SCALES.at(-1);
+  toast(''); place(); wake();
+}
+function closeDecoder() { try { dec && dec.state !== 'closed' && dec.close(); } catch {} dec = null; }
+function openDecoder() {
+  const mine = round;
+  closeDecoder();
+  dec = new VideoDecoder({
+    output(f) {
+      const id = f.timestamp, {rects, got} = waiting.get(id) ?? {};
+      if (mine === round && rects) { waiting.delete(id); cover(id, rects, (x, y, w, h) => ctx.drawImage(f, x, y, w, h, x, y, w, h)); ack(id, got, true); }
+      f.close();
+    },
+    error(e) { console.warn('decoder', e.message); if (mine === round) { closeDecoder(); waiting.clear(); send({t: 'key'}); } }});
+  dec.configure({codec, optimizeForLatency: true});
+}
+/** Mark what a message will paint, so older ones that finish later stay away. */
+function claim(id, rects) {
+  for (let i = 0; i < rects.length; i += 4)
+    for (let y = rects[i + 1] / T | 0; y * T < rects[i + 1] + rects[i + 3]; y++)
+      newest.fill(id, y * cols + (rects[i] / T | 0), y * cols + Math.ceil((rects[i] + rects[i + 2]) / T));
+}
+/** Paint rectangles, leaving out squares that something newer covers. */
+function cover(id, rects, paint) {
+  for (let i = 0; i < rects.length; i += 4) {
+    const x = rects[i], y = rects[i + 1], w = rects[i + 2], h = rects[i + 3];
+    const c0 = x / T | 0, c1 = Math.ceil((x + w) / T), r0 = y / T | 0, r1 = Math.ceil((y + h) / T);
+    let old = false;
+    for (let r = r0; r < r1 && !old; r++) for (let c = c0; c < c1; c++) if (newest[r * cols + c] !== id) { old = true; break; }
+    if (!old) { paint(x, y, w, h); continue; }
+    for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) {
+      if (newest[r * cols + c] !== id) continue;
+      let e = c + 1;
+      while (e < c1 && newest[r * cols + e] === id) e++;
+      paint(c * T, r * T, Math.min(e * T, W) - c * T, Math.min(r * T + T, H) - r * T);
+      c = e;
+    }
+  }
+}
+function video(v, b, got) {
+  const n = v.getUint16(2, true), id = v.getUint32(4, true), rects = new Uint16Array(b.slice(8, 8 + n * 8));
+  claim(id, rects);
+  const key = v.getUint8(1) === 1;
+  if (!dec) { if (!key || !codec) return send({t: 'key'}); openDecoder(); }
+  waiting.set(id, {rects, got});
+  try { dec.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: id, data: new Uint8Array(b, 8 + n * 8)})); }
+  catch (e) { console.warn('decode', e.message); closeDecoder(); waiting.clear(); send({t: 'key'}); }
+}
+async function tiles(v, b, got) {
+  const n = v.getUint16(2, true), id = v.getUint32(4, true), jpeg = v.getUint8(1) >> 1 & 1, mine = round;
+  const rects = new Uint16Array(n * 4), sizes = [];
+  for (let i = 0, p = 8; i < n; i++, p += 12) {
+    for (let k = 0; k < 4; k++) rects[i * 4 + k] = v.getUint16(p + k * 2, true);
+    sizes.push(v.getUint32(p + 8, true));
+  }
+  claim(id, rects);
+  let at = 8 + n * 12;
+  try {
+    const parts = await Promise.all(sizes.map((size, i) => {
+      const data = new Uint8Array(b, at, size); at += size;
+      return jpeg ? createImageBitmap(new Blob([data], {type: 'image/jpeg'})) : inflate(data, rects[i * 4 + 2], rects[i * 4 + 3]);
+    }));
+    if (mine !== round) return;
+    parts.forEach((p, i) => {
+      const r = rects.subarray(i * 4, i * 4 + 4);
+      cover(id, r, jpeg ? (x, y, w, h) => ctx.drawImage(p, x - r[0], y - r[1], w, h, x, y, w, h)
+                        : (x, y, w, h) => ctx.putImageData(p, r[0], r[1], x - r[0], y - r[1], w, h));
+    });
+    ack(id, got, false);
+  } catch (e) { console.warn('tiles', e.message); if (mine === round) send({t: 'key'}); }
+}
+async function inflate(data, w, h) {
+  const s = new DecompressionStream('deflate-raw'), out = s.writable.getWriter(), r = s.readable.getReader();
+  out.write(data).catch(() => {}); out.close().catch(() => {});
+  const px = new Uint8ClampedArray(w * h * 4);
+  for (let n = 0;;) {
+    const {done, value} = await r.read();
+    if (done) { if (n !== px.length) throw Error('short piece'); break; }
+    px.set(value, n); n += value.length;
+  }
+  return new ImageData(px, w, h);
+}
+
+// ---- connection
+const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+const ack = (id, got, v) => send({t: 'ack', id, got, v, at: performance.now()});
+function name() {
+  const u = navigator.userAgent;
+  const b = /Edg\//.test(u) ? 'Edge' : /Firefox\//.test(u) ? 'Firefox' : /Chrome\//.test(u) ? 'Chrome' : /Safari\//.test(u) ? 'Safari' : 'Browser';
+  const o = /Windows/.test(u) ? 'Windows' : /CrOS/.test(u) ? 'ChromeOS' : /Android/.test(u) ? 'Android' : /iPad|iPhone/.test(u) ? 'iOS' : /Mac/.test(u) ? 'Mac' : /Linux/.test(u) ? 'Linux' : 'unknown system';
+  return b + ' on ' + o;
+}
+function connect() {
+  if (over) return;
+  const s = ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws');
+  s.binaryType = 'arraybuffer';
+  s.onopen = () => {
+    tries = 0;
+    const v = view(); sentView = JSON.stringify(v);
+    let token; try { token = localStorage.getItem('token'); } catch {}
+    send({t: 'hello', build: '%BUILD%', token, name: name(), video: canVideo, screen: number, ...v});
+  };
+  s.onmessage = e => {
+    if (typeof e.data !== 'string') {
+      const v = new DataView(e.data), got = performance.now();
+      switch (v.getUint8(0)) {
+        case 1: return video(v, e.data, got);
+        case 2: return void tiles(v, e.data, got);
+        case 3: pointer.on = !!v.getUint8(1); pointer.x = v.getFloat32(4, true); pointer.y = v.getFloat32(8, true); return pointer.draw();
+        case 4: {
+          [pointer.hx, pointer.hy, pointer.w, pointer.h] = [4, 8, 12, 16].map(o => v.getFloat32(o, true));
+          const old = cur.src; cur.src = URL.createObjectURL(new Blob([new Uint8Array(e.data, 20)], {type: 'image/png'}));
+          if (old) URL.revokeObjectURL(old);
+          return pointer.draw();
+        }
+      }
+      return;
+    }
+    const m = JSON.parse(e.data);
+    switch (m.t) {
+      case 'hb': return send({t: 'hb', s: m.s, c: performance.now()});
+      case 'screen': return begin(m);
+      case 'starting': return scr ? toast('Changing the size…') : say('Setting up the screen', 'Your Mac is adding a display. This takes a few seconds, longer when it is busy.');
+      case 'codec': if (m.codec !== codec) { codec = m.codec; closeDecoder(); } return;
+      case 'pair': return say('Allow this on your Mac', 'Your Mac is showing the same number. Press Allow there and this becomes its second screen.', m.code);
+      case 'token': try { localStorage.setItem('token', m.token); } catch {} return;
+      case 'reload': {  // the app was updated; once a minute at most, in case something serves an old copy
+        let last = 0; try { last = +sessionStorage.getItem('reloaded'); sessionStorage.setItem('reloaded', Date.now()); } catch {}
+        if (Date.now() - last > 60000) return location.reload();
+        over = true; return say('Reload this page', 'The app on your Mac is newer than this page.');
+      }
+      case 'wait': say('One moment', 'Another computer is being connected.'); return void setTimeout(() => s.close(), 3500);
+      case 'refused': over = true; return say('Not allowed', 'Your Mac said no. Reload this page to ask again.');
+      case 'replaced': over = true; return say('Open somewhere else', 'Another window took over as the second screen. Reload to use this one.');
+      case 'off': over = true; return say('Turned off', 'Your Mac ended the connection. Reload this page to use it again.');
+      case 'permission': return say('Your Mac needs one permission', 'On the Mac, allow Second Monitor under System Settings, Privacy & Security, Screen & System Audio Recording.');
+      case 'problem': return toast(m.text);
+      case 'stats': return stats(m);
+    }
+  };
+  s.onclose = () => {
+    if (s !== ws || over) return;
+    round++; closeDecoder(); waiting.clear();
+    // keep the last picture up through a short drop
+    if (tries > 5 || !scr) { scr = null; say('Looking for your Mac', 'Check that it is awake and on the same network. This page connects by itself.'); }
+    else toast('Reconnecting…');
+    setTimeout(connect, Math.min(250 * 2 ** tries++, 3000));
+  };
+}
+addEventListener('pagehide', () => ws && ws.close(1000));
+
+// ---- controls
+const statsOn = () => !$('stats').hidden;
+function stats(m) {
+  window.__stats = m;
+  if (!statsOn()) return;
+  const rows = [['Delay', m.delay == null ? 'idle' : m.delay.toFixed(1) + ' ms'], ['Round trip', m.rtt.toFixed(1) + ' ms'], ['Decoding', m.work.toFixed(1) + ' ms'],
+    ['Updates', m.fps + ' /s'], ['of them video', m.video + ' /s'], ['Data', m.mbps.toFixed(1) + ' Mbit/s'],
+    ['Screen', W + ' × ' + H + ' @ ' + scr.hz], ['Mode', canVideo ? 'video + exact' : 'JPEG + exact']];
+  $('stats').replaceChildren(...rows.flat().map(t => Object.assign(document.createElement('span'), {textContent: t})));
+}
+const fill = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {});
+document.addEventListener('fullscreenchange', () => $('full').textContent = document.fullscreenElement ? 'Leave full screen' : 'Fill the screen');
+function step(d) {
+  if (!scr) return;
+  const s = d > 0 ? SCALES.find(v => v > scr.scale + .01) : SCALES.findLast(v => v < scr.scale - .01);
+  if (s) send({t: 'scale', scale: s});
+}
+$('full').onclick = fill; $('less').onclick = () => step(1); $('more').onclick = () => step(-1);
+$('stat').onclick = () => { $('stats').hidden = statsOn(); };
+$('stage').ondblclick = fill;
+addEventListener('keydown', e => {
+  if (!scr || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'f') fill(); else if (e.key === 's') $('stat').click();
+  else if (e.key === '+' || e.key === '=') step(1); else if (e.key === '-') step(-1);
+});
+function stir() {
+  document.body.classList.remove('quiet'); clearTimeout(quietAt);
+  quietAt = setTimeout(() => { if (scr && !$('bar').matches(':hover')) document.body.classList.add('quiet'); }, 2500);
+}
+addEventListener('mousemove', stir); addEventListener('keydown', stir); stir();
+
+// ---- keep this computer's display on while it is a monitor
+let lock;
+async function wake() { try { if (!lock || lock.released) lock = await navigator.wakeLock.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && scr) { wake(); dispatchEvent(new Event('resize')); } });
+
+(async () => {
+  try { canVideo = (await VideoDecoder.isConfigSupported({codec: 'avc1.640033', codedWidth: 1920, codedHeight: 1200})).supported === true; } catch {}
+  if (!new URLSearchParams(location.search).has('hz')) {  // how fast this display refreshes
+    const t = await Promise.race([new Promise(done => { const at = []; const f = n => at.push(n) < 24 ? requestAnimationFrame(f) : done(at); requestAnimationFrame(f); }),
+      new Promise(done => setTimeout(done, 700))]);
+    if (t) { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); hz = 1000 / d[d.length >> 1]; }
+  } else hz = +new URLSearchParams(location.search).get('hz') || 60;
+  connect();
+})();
+</script>

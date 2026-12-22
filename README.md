@@ -4,6 +4,8 @@ Turn a Mac, or anything with a modern browser, into an extra monitor for your Li
 
 It adds a virtual screen to Hyprland or Sway and streams it to a web page. The screen resizes to fit the browser window, and only the parts that change are sent. It's view only, so you keep using the keyboard and mouse on your Linux computer. Close the page and the extra screen goes away.
 
+**On a Mac?** This fork adds a native Mac host: the Mac gets a real extra display, shown on any computer with a browser. See [mac/README.md](mac/README.md). Everything below is about the Linux version.
+
 There are two ways to run it:
 
 - **The app**: a tray icon, a settings window and the `second-monitor` command.
