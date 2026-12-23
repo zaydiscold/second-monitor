@@ -4,12 +4,29 @@ Turn a Mac, or anything with a modern browser, into an extra monitor for your Li
 
 It adds a virtual screen to Hyprland or Sway and streams it to a web page. The screen resizes to fit the browser window, and only the parts that change are sent. It's view only, so you keep using the keyboard and mouse on your Linux computer. Close the page and the extra screen goes away.
 
-**On a Mac?** This fork adds a native Mac host: the Mac gets a real extra display, shown on any computer with a browser. See [mac/README.md](mac/README.md). Everything below is about the Linux version.
+**On a Mac?** This fork adds a native Mac host: the Mac gets a real extra display, shown on any computer with a browser. See [mac/README.md](mac/README.md). The version written in Blood scrolls and types faster than the Swift one and sends far less data: [the numbers](#mac-host-blood-against-swift). The rest of this page is about the Linux version.
 
 There are two ways to run it:
 
 - **The app**: a tray icon, a settings window and the `second-monitor` command.
 - **The plain script**: `monitor_latest.py`, which runs in a terminal and needs nothing but Python 3.9.
+
+## Mac host: Blood against Swift
+
+The Mac host exists twice, with the same page and the same features: in Swift, and in [Blood](https://blood-lang.org) with a screen codec of its own. Over a simulated weak Wi-Fi:
+
+| | Blood | Swift |
+|---|---|---|
+| Delay, scrolling | **19.9 ms** | 24.3 ms |
+| Delay, typing | **13.3 ms** | 14.5 ms |
+| Delay, a film | 25.6 ms | **24.4 ms** |
+| Every pixel sharp after a new page | **50 ms** | 666 ms |
+| Data, scrolling | **0.8 Mbit/s** | 3.2 Mbit/s |
+| Data, a new page now and then | **0.6 Mbit/s** | 10.6 Mbit/s |
+| Processor time, 6 s of scrolling | 2.1 s | **1.5 s** |
+| Memory at its peak, scrolling | 112 MB | **92 MB** |
+
+Middle values of three runs each on the same Mac, taking turns. On a fast connection scrolling is 3.7 ms against 8.8, but new pages are quicker in Swift (10.8 ms against 13.7). [All results and how they were measured](mac/README.md#blood-against-swift).
 
 ## Requirements
 
