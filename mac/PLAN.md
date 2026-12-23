@@ -42,7 +42,8 @@ the tools in `tools/` measure both in the same way.
 ## Next
 
 - [ ] Replace the Swift version once the Blood one is ahead or level everywhere
-- [ ] Push it to the fork, with the comparison, losses included
+- [x] Push it to the fork, with the comparison, losses included: see the README
+- [ ] The codec on the processor: half the time while scrolling, and new pages on a fast connection
 - [ ] Offer it to the original project
 - [ ] Send what we learned to the Blood project: each with a small program that shows it. They take issues, not outside pull requests
 - [ ] More screens: the old Intel Mac, a Raspberry Pi
