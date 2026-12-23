@@ -3,10 +3,11 @@ namespace codec
 // Both directions go through the same code: `enc` is a constant at every call, so
 // each side keeps only its half. The main stream grows from the front of `buf`,
 // plain bits come from its back.
+@derive(Copy)
 pub struct Coder {
     low: u64 = 0
-    range: u32 = 0xffffffff
-    code: u32 = 0
+    range: u64 = 0xffffffffffffff
+    code: u64 = 0
     pos: u64 = 0
     end: u64 = 0
     back: u64 = 0
@@ -27,42 +28,52 @@ priv fn carry(mut buf: [u8], pos: u64) {
     }
 }
 
+// `low` has 56 bits, and one above them for a carry. The upper 32 go out together.
 @inline(always)
 @overflow(wrap)
 priv fn shift_out(mut c: Coder, mut buf: [u8]) {
-    let b = c.low >> 24
-    if b > 255 { carry(mut buf, c.pos) }
-    if c.pos < buf.len() { buf[c.pos] = (b & 255).to_u8() }
-    c.pos += 1
-    c.low = (c.low & 0xffffff) << 8
+    if (c.low >> 56) != 0 { carry(mut buf, c.pos) }
+    if c.pos < buf.len() && buf.len() - c.pos >= 4 { std.bytes.store_u32_be_slice(mut buf, c.pos, ((c.low >> 24) & 0xffffffff).to_u32()) }
+    c.pos += 4
+    c.low = (c.low & 0xffffff) << 32
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn shift_in(mut c: Coder, buf: [u8]) {
-    let b = if c.pos < buf.len() { buf[c.pos].to_u32() } else { 0u32 }
-    c.pos += 1
-    c.code = (c.code << 8) | b
+    let b = if c.pos < buf.len() && buf.len() - c.pos >= 4 { std.bytes.load_u32_be(buf, c.pos) } else { tail(buf, c.pos) }
+    c.pos += 4
+    c.code = (c.code << 32) | b.to_u64()
+}
+
+// The last bytes of a message, zeros after them.
+@cold
+@overflow(wrap)
+priv fn tail(buf: [u8], pos: u64) -> u32 {
+    let v = 0u32
+    for k in 0..4u64 { v = (v << 8) | (if pos + k < buf.len() { buf[pos + k].to_u32() } else { 0u32 }) }
+    v
 }
 
 // One yes or no with probability p / 65536 of yes. p stays within 32..65504, so
-// range never reaches zero: at least 256 * 32 remain, and two shifts restore it.
+// range never reaches zero: it is at least 1 << 24 before, so 256 * 32 remain, and one
+// step of 32 bits restores it.
 @inline(always)
 @overflow(wrap)
 priv fn bit(mut c: Coder, mut buf: [u8], mut p: u16, v: bool, enc: bool) -> bool {
     let q = p.to_u32()
-    let bound = (c.range >> 16) * q
+    let bound = (c.range >> 16) * q.to_u64()
     let on = if enc { v } else { c.code < bound }
     if on {
         c.range = bound
-        p = (q + ((65504 - q) >> 5)).to_u16()
     } else {
         c.range -= bound
-        if enc { c.low += bound.to_u64() } else { c.code -= bound }
-        p = (q - ((q - 32) >> 5)).to_u16()
+        if enc { c.low += bound } else { c.code -= bound }
     }
-    while c.range < 0x1000000 {
-        c.range = c.range << 8
+    // Towards 65504 or 32, a 32nd of the way, rounded down.
+    p = (p.to_i32() + (((if on { 65504i32 } else { 32i32 }) - p.to_i32()) >> 5)).to_u16()
+    if c.range < 0x1000000 {
+        c.range = c.range << 32
         if enc { shift_out(mut c, mut buf) } else { shift_in(mut c, buf) }
     }
     on
@@ -94,23 +105,28 @@ priv fn plain(mut c: Coder, mut buf: [u8], v: u64, n: u64, enc: bool) -> u64 {
     got
 }
 
-// Fewest bytes that decode right whatever follows them, then the plain bits moved up behind.
+// Fewest bytes that decode right whatever follows them, then the plain bits moved up
+// behind. range is at least 1 << 24, so five bytes always do: 1 to 5 of the 7 in `low`.
 @overflow(wrap)
 priv fn finish(mut c: Coder, mut buf: [u8]) -> u64 {
-    let mask = 0xffffffu64
-    let v = (c.low + mask) & (std.u64.MAX - mask)
-    if v + mask >= c.low + c.range.to_u64() {
-        mask = 0xffff
+    let n = 1u64
+    let v = 0u64
+    while n < 7 {
+        let mask = (1u64 << (56 - 8 * n)) - 1
         v = (c.low + mask) & (std.u64.MAX - mask)
+        if v + mask < c.low + c.range { break }
+        n += 1
     }
-    c.low = v
-    shift_out(mut c, mut buf)
-    if mask == 0xffff { shift_out(mut c, mut buf) }
+    if (v >> 56) != 0 { carry(mut buf, c.pos) }
+    for k in 0..n {
+        if c.pos < buf.len() { buf[c.pos] = ((v >> (48 - 8 * k)) & 255).to_u8() }
+        c.pos += 1
+    }
     if c.held > 0 {
         c.back += 1
         if c.back <= buf.len() { buf[buf.len() - c.back] = (c.bits & 255).to_u8() }
     }
-    let n = c.pos + c.back
+    n = c.pos + c.back
     if n > buf.len() { return 0 }
     // Downwards, so eight at a time never reads what it wrote: the gap is at least
     // eight, or it goes byte by byte.
@@ -131,15 +147,19 @@ priv fn finish(mut c: Coder, mut buf: [u8]) -> u64 {
 @overflow(wrap)
 priv fn start(mut c: Coder, buf: [u8]) {
     c.end = buf.len()
-    for _ in 0..4u64 { shift_in(mut c, buf) }
+    for k in 0..7u64 { c.code = (c.code << 8) | (if k < buf.len() { buf[k].to_u64() } else { 0u64 }) }
+    c.pos = 7
 }
 
-// The coder looks ahead two or three bytes at the end, and both streams must meet exactly.
+// The coder has seven bytes in hand and the last 1 to 5 of them were sent, so it looks
+// 2 to 6 bytes ahead at the end. Both streams must meet.
 @overflow(wrap)
 priv fn met(c: Coder) -> bool {
     let sum = c.pos + c.back
-    sum == c.end + 3 || sum == c.end + 2
+    sum >= c.end + 2 && sum <= c.end + AHEAD
 }
+
+const AHEAD: u64 = 6
 
 // The fixed odds of the first yes or no of a message: "forget everything first".
 const AFRESH: u16 = 64

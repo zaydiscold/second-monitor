@@ -74,29 +74,30 @@ It is view only. Keep using the Mac's keyboard and mouse.
 ## Blood against Swift
 
 Measured on 22 December 2026 with `tools/compare.mjs`: the same pictures and the same Chrome on one M4 Pro, the two
-taking turns, four runs each, over a simulated weak Wi-Fi (20 Mbit/s, uneven delays, dropouts). Middle values.
-No run had a wrong pixel.
+taking turns, three runs each, over a simulated weak Wi-Fi (20 Mbit/s, uneven delays, dropouts). Middle values.
+No run had a wrong pixel. The Mac was busy with other work, for both alike.
 
 | | Blood | Swift |
 |---|---|---|
-| Until it shows: typing | 13.4 ms | 14.8 ms |
-| scrolling | 25.5 ms | 23.2 ms |
-| a new page | 59 ms | **54 ms**, still blurry |
-| a film | 24 ms | 24 ms |
-| Until every pixel is sharp: scrolling | **26 ms** | 597 ms after it stops |
-| a new page | **59 ms** | 661 ms |
-| Data: typing | **0.3 Mbit/s** | 2.1 |
-| scrolling | **2.6 Mbit/s** | 3.4 |
-| a new page now and then | **0.9 Mbit/s** | 10.6 |
-| a film | **2.8 Mbit/s** | 4.1 |
-| First picture | **193 ms** | 222 ms |
-| Processor time, 6 s of scrolling | 2.5 s | **1.0 s** |
-| Memory at its peak, scrolling | 88 MB | **65 MB** |
-| Program | 1.04 MB | **0.90 MB** |
+| Until it shows: typing | **13.3 ms** | 14.5 ms |
+| scrolling | **19.9 ms** | 24.3 ms |
+| a new page | **50 ms** | 54 ms, still blurry |
+| a film | 25.6 ms | **24.4 ms** |
+| Until every pixel is sharp: scrolling | **20 ms** | 697 ms after it stops |
+| a new page | **50 ms** | 666 ms |
+| Data: typing | **0.1 Mbit/s** | 1.8 |
+| scrolling | **0.8 Mbit/s** | 3.2 |
+| a new page now and then | **0.6 Mbit/s** | 10.6 |
+| a film | **2.4 Mbit/s** | 3.9 |
+| Processor time, 6 s of scrolling | 2.1 s | **1.5 s** |
+| Memory at its peak, scrolling | 112 MB | **92 MB** |
+| Program | 1.07 MB | **0.90 MB** |
 
-Without the bad network, scrolling takes 7.3 ms against 8.7, and a new page 16.3 against 10.7: there the video
-hardware is quicker than our codec on the processor. The slowest one in twenty while scrolling is better in Swift
-on both networks (100 ms against 82, 14 against 12).
+Without the bad network, scrolling takes 3.7 ms against 8.8, and a new page 13.7 against 10.8.
+
+Where Swift is still ahead: processor time while scrolling, memory, new pages on a fast connection, the slowest
+new pages on a weak one (one in twenty takes 103 ms against 76), and a film that starts right as the page opens
+(one picture in twenty of its first second takes 773 ms against 212).
 
 ## How it works
 

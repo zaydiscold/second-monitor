@@ -1,6 +1,6 @@
 # Screen codec: status
 
-**Usable since 22 December 2026, 15:40.** Both ends work, tests pass, the interface below stays.
+**Usable since 22 December 2026, 15:40, second version since 18:00.** Both ends work, tests pass, the interface below stays.
 The bytes inside a message may still change while it is being improved, so always build
 both ends from the same state (`./build.sh` does).
 

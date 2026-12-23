@@ -8,6 +8,7 @@ blood/bench/judge
 blood/bench/results/
 blood/codec/native/codec.h
 blood/codec/wasm/codec.wasm
+blood/fastpack/
 blood/lib/
 blood/tiles/.blood/
 build/

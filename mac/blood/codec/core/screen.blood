@@ -44,7 +44,7 @@ priv fn new_screen(w: u64, h: u64) -> Screen {
         kinds: Vec.filled<u8>((wide + 1) * (high + 1), 0),
         places: Vec.filled<u8>((wide + 1) * (high + 1), 0),
         kept: Vec.filled<u8>(wide + 1, 0),
-        seen: Vec.filled<u32>(65536, 0),
+        seen: Vec.filled<u32>(131072, 0),
         turned: Vec.filled<u32>(COLOURS * 2, 0),
         model: new_model(), moves: [Move {}; 8], count: 1,
     }
@@ -191,6 +191,108 @@ priv fn map(mut c: Coder, mut buf: [u8], mut s: Screen, enc: bool) {
     }
 }
 
+// How many of the `most` pixels from `i` on are `w`.
+@inline(always)
+@overflow(wrap)
+priv fn alike_from(pic: [u32], i: u64, most: u64, w: u32) -> u64 {
+    let p = pic[i..i + most]
+    let v = std.simd.u32x4.splat(w)
+    let n = 0u64
+    while n + 16 <= p.len() {
+        let d = (std.simd.u32x4.load_slice(p, n) ^ v) | (std.simd.u32x4.load_slice(p, n + 4) ^ v) | (std.simd.u32x4.load_slice(p, n + 8) ^ v) | (std.simd.u32x4.load_slice(p, n + 12) ^ v)
+        if std.simd.u32x4.reduce_max(d) != 0 { break }
+        n += 16
+    }
+    while n + 4 <= p.len() && std.simd.u32x4.reduce_max(std.simd.u32x4.load_slice(p, n) ^ v) == 0 { n += 4 }
+    while n < p.len() && p[n] == w { n += 1 }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn paint_run(mut pic: [u32], i: u64, n: u64, w: u32) {
+    let v = std.simd.u32x4.splat(w)
+    let k = 0u64
+    while k + 4 <= n {
+        std.simd.u32x4.store_slice(v, mut pic, i + k)
+        k += 4
+    }
+    while k < n {
+        pic[i + k] = w
+        k += 1
+    }
+}
+
+// New content from pixel i up to `end`, all in one row. On its own, and with its own
+// copy of the coder, so that all it needs stays in registers. False if damaged.
+@inline(always)
+@overflow(wrap)
+priv fn fresh(mut state: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut pic: [u32], up: u64, from: u64, end: u64, enc: bool) -> bool {
+    let c = state
+    let i = from
+    // The neighbours and their products move along: only one is read anew for each pixel.
+    let w = pic[i - 1]
+    let nw = pic[i - up - 1]
+    let nn = pic[i - up]
+    let pww = mix(pic[i - 2])
+    let pw = mix(w)
+    let pnw = mix(nw)
+    let pn = mix(nn)
+    while i < end {
+        let ne = pic[i - up + 1]
+        let q = shape(w, nn, nw, ne)
+        if q != 15 {
+            let pne = mix(ne)
+            let got = pixel(mut c, mut buf, mut m, mut seen, if enc { pic[i] } else { 0 }, context(pww, pw, pn, pnw, pne), q, w, nn, nw, 0, enc)
+            if !enc { pic[i] = got }
+            i += 1
+            w = got
+            nw = nn
+            nn = ne
+            pww = pw
+            pw = mix(got)
+            pnw = pn
+            pn = pne
+            continue
+        }
+        // Flat: the longest stretch over which it stays so, then how much of it holds.
+        let most = 1 + alike_from(pic, i - up + 2, end - i - 1, w)
+        let run = if enc { alike_from(pic, i, most, w) } else { 0u64 }
+        let top = log2(most)
+        if bit(mut c, mut buf, mut m.run_all[(if top > 7 { 7u64 } else { top }) & 7], run == most, enc) {
+            if !enc { paint_run(mut pic, i, most, w) }
+            // Everything up to here is w, only the next one above may not be.
+            i += most
+        } else {
+            let far = c
+            run = if enc { length_out(mut far, mut buf, mut m, most, run) } else { length_in(mut far, mut buf, mut m, most) }
+            c = far
+            if run >= most { return false }
+            if !enc { paint_run(mut pic, i, run, w) }
+            i += run
+            let then = pic[i - up + 1]
+            let got = pixel(mut c, mut buf, mut m, mut seen, if enc { pic[i] } else { 0 }, context(pw, pw, pw, pw, mix(then)), shape(w, w, w, then), w, w, w, w, enc)
+            if !enc { pic[i] = got }
+            i += 1
+            w = got
+        }
+        nw = pic[i - up - 1]
+        nn = pic[i - up]
+        pww = pw
+        pw = mix(w)
+        pnw = pww
+        pn = mix(nn)
+    }
+    state = c
+    true
+}
+
+@inline(never)
+priv fn fresh_out(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut pic: [u32], up: u64, from: u64, end: u64) -> bool { fresh(mut c, mut buf, mut m, mut seen, mut pic, up, from, end, true) }
+
+@inline(never)
+priv fn fresh_in(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut pic: [u32], up: u64, from: u64, end: u64) -> bool { fresh(mut c, mut buf, mut m, mut seen, mut pic, up, from, end, false) }
+
 // One pixel row of a run of coded blocks. Pixel x of the run is at `at + x`, its
 // block is `block + x / 8`. When encoding, the picture holds the new content and
 // the old one is in `old`; when decoding, `old` is empty and the moved old content
@@ -206,55 +308,12 @@ priv fn stretch(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut 
         while to < n && kinds[block + (to >> 3)] == kind { to += 8 }
         if to > n { to = n }
         if kind == NEW {
-            while x < to {
-                let i = at + x
-                let w = pic[i - 1]
-                let t = i - up
-                let nn = pic[t]
-                let nw = pic[t - 1]
-                let ne = pic[t + 1]
-                if w != nn || nn != nw || nn != ne {
-                    pic[i] = pixel(mut c, mut buf, mut m, mut seen, pic[i], pic[i - 2], w, nn, nw, ne, 0, enc)
-                    x += 1
-                    continue
-                }
-                // Flat: the longest stretch over which it stays so, then how much of it holds.
-                let most = 1u64
-                let left = to - x
-                let v = std.simd.u32x4.splat(w)
-                while most + 4 <= left && std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(pic, t + most + 1) == v) == 15 { most += 4 }
-                while most < left && pic[t + most + 1] == w { most += 1 }
-                let run = 0u64
-                if enc {
-                    while run + 4 <= most && std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(pic, i + run) == v) == 15 { run += 4 }
-                    while run < most && pic[i + run] == w { run += 1 }
-                }
-                let top = log2(most)
-                if bit(mut c, mut buf, mut m.run_all[(if top > 7 { 7u64 } else { top }) & 7], run == most, enc) {
-                    if !enc {
-                        let k = 0u64
-                        while k + 4 <= most {
-                            std.simd.u32x4.store_slice(v, mut pic, i + k)
-                            k += 4
-                        }
-                        while k < most {
-                            pic[i + k] = w
-                            k += 1
-                        }
-                    }
-                    x += most
-                    continue
-                }
-                run = length(mut c, mut buf, mut m, most, run, enc)
-                if run >= most {
-                    c.bad = true
-                    return
-                }
-                if !enc { for k in 0..run { pic[i + k] = w } }
-                let e = i + run
-                pic[e] = pixel(mut c, mut buf, mut m, mut seen, pic[e], w, w, w, w, pic[e - up + 1], w, enc)
-                x += run + 1
+            let ok = if enc { fresh_out(mut c, mut buf, mut m, mut seen, mut pic, up, at + x, at + to) } else { fresh_in(mut c, mut buf, mut m, mut seen, mut pic, up, at + x, at + to) }
+            if !ok {
+                c.bad = true
+                return
             }
+            x = to
         } else if kind == PHOTO {
             while x < to {
                 let i = at + x
@@ -271,14 +330,45 @@ priv fn stretch(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut 
                 let shift = if enc { moved[(places[b] & 7).to_u64()] } else { 0i64 }
                 let near = (kept[f + 1] & 1).to_u64() + (if x > 0 { (kept[f] & 1).to_u64() * 2 } else { 0u64 })
                 let same = enc
-                if enc {
+                let settled = false
+                if x + 8 <= to {
+                    // Eight at once if they are all one colour, or need no turning.
+                    let i = at + x
+                    let from = if enc { (i.to_i64() + shift).to_u64() } else { i }
+                    let a = if enc { std.simd.u32x4.load_slice(old, from) } else { std.simd.u32x4.load_slice(pic, from) }
+                    let c4 = if enc { std.simd.u32x4.load_slice(old, from + 4) } else { std.simd.u32x4.load_slice(pic, from + 4) }
+                    let plain8 = !turn
+                    if turn {
+                        let r = std.simd.u32x4.splat(std.simd.u32x4.lane(a, 0))
+                        if (std.simd.boolx4.bitmask(a == r) & std.simd.boolx4.bitmask(c4 == r)) == 15 {
+                            a = std.simd.u32x4.splat(turned_to(turned, std.simd.u32x4.lane(a, 0)))
+                            c4 = a
+                            plain8 = true
+                        }
+                    }
+                    if plain8 {
+                        if enc { same = (std.simd.boolx4.bitmask(a == std.simd.u32x4.load_slice(pic, i)) & std.simd.boolx4.bitmask(c4 == std.simd.u32x4.load_slice(pic, i + 4))) == 15 }
+                        same = bit(mut c, mut buf, mut m.chunk[(near + one(turn) * 4) & 7], same, enc)
+                        kept[f + 1] = if same { 1 } else { 0 }
+                        if same {
+                            if turn && !enc {
+                                std.simd.u32x4.store_slice(a, mut pic, i)
+                                std.simd.u32x4.store_slice(c4, mut pic, i + 4)
+                            }
+                            x = e
+                            continue
+                        }
+                        settled = true
+                    }
+                }
+                if enc && !settled {
                     for k in x..e {
                         let r = old[((at + k).to_i64() + shift).to_u64()]
                         if turn { r = turned_to(turned, r) }
                         if pic[at + k] != r { same = false }
                     }
                 }
-                same = bit(mut c, mut buf, mut m.chunk[(near + one(turn) * 4) & 7], same, enc)
+                if !settled { same = bit(mut c, mut buf, mut m.chunk[(near + one(turn) * 4) & 7], same, enc) }
                 kept[f + 1] = if same { 1 } else { 0 }
                 if same {
                     if turn && !enc { for k in x..e { pic[at + k] = turned_to(turned, pic[at + k]) } }
@@ -303,7 +393,7 @@ priv fn stretch(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut 
                         continue
                     }
                     past = past * 2
-                    let got = pixel(mut c, mut buf, mut m, mut seen, pic[i], pic[i - 2], w, nn, nw, ne, r, enc)
+                    let got = pixel(mut c, mut buf, mut m, mut seen, pic[i], context(mix(pic[i - 2]), mix(w), mix(nn), mix(nw), mix(ne)), shape(w, nn, nw, ne), w, nn, nw, r, enc)
                     pic[i] = got
                     if turn {
                         let j = slot(was, 12) * 2

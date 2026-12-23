@@ -33,9 +33,11 @@ id=$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Applica
 codesign --force --options runtime --sign "${id:--}" "$app"
 codesign --verify --strict "$app"
 if [ -n "$install" ]; then
+  running=$(pgrep -f "^/Applications/Second Monitor.app/Contents/MacOS/" || true)
   osascript -e 'quit app id "dev.zaydk.SecondMonitor"' 2>/dev/null || true
   sleep 1
   rm -rf "/Applications/Second Monitor.app"
   ditto "$app" "/Applications/Second Monitor.app"
   echo "Installed /Applications/Second Monitor.app"
+  [ -z "$running" ] || open -a "/Applications/Second Monitor.app"   # it was in use, so bring the screen back
 fi

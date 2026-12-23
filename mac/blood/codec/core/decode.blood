@@ -77,9 +77,9 @@ pub fn decode(mut d: Decoder, mut message: [u8], mut pic: [u32], mut rects: [u32
     std.slice.fill(mut d.s.kinds, 0)
     std.slice.fill(mut d.s.places, 0)
     map(mut c, mut message, mut d.s, false)
-    if c.bad || c.pos + c.back > c.end + 3 { return -1 }
+    if c.bad || c.pos + c.back > c.end + AHEAD { return -1 }
     bring(mut pic, d.s)
-    rows(mut c, mut message, mut d.s, mut pic, [0u32; 1], c.end + 3, false)
+    rows(mut c, mut message, mut d.s, mut pic, [0u32; 1], c.end + AHEAD, false)
     if c.bad || !met(c) { return -1 }
     d.ready = true
     draw(d.s, mut rects)

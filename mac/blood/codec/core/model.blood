@@ -50,12 +50,21 @@ priv fn log2(x: u64) -> u64 { 63 - x.leading_zeros() }
 @overflow(wrap)
 priv fn slot(x: u32, bits: u32) -> u64 { ((x * 0x9e3779b1) >> (32 - bits)).to_u64() }
 
-// Where the colours last seen after these five neighbours are kept: 32768 pairs.
+// Where the colours last seen after these five neighbours are kept. Every colour is
+// multiplied once, and the products move along with the neighbours: see `fresh`.
 @inline(always)
 @overflow(wrap)
-priv fn context(ww: u32, w: u32, n: u32, nw: u32, ne: u32) -> u64 {
-    let h = ww.to_u64() * 0xa0761d6478bd642f + w.to_u64() * 0x9e3779b97f4a7c15 + n.to_u64() * 0xc2b2ae3d27d4eb4f + nw.to_u64() * 0x165667b19e3779f9 + ne.to_u64() * 0xd6e8feb86659fd93
-    (((h ^ (h >> 29)) * 0xff51afd7ed558ccd) >> 49) * 2
+priv fn mix(v: u32) -> u64 { v.to_u64() * 0x9e3779b97f4a7c15 }
+
+@inline(always)
+@overflow(wrap)
+priv fn context(ww: u64, w: u64, n: u64, nw: u64, ne: u64) -> u64 { n ^ (nw << 7) ^ (ne << 13) ^ (ww << 19) ^ (w << 3) }
+
+// Which of the neighbours are alike. 15: all four.
+@inline(always)
+@overflow(wrap)
+priv fn shape(w: u32, n: u32, nw: u32, ne: u32) -> u64 {
+    (if w == n { 1u64 } else { 0u64 }) | (if n == ne { 2u64 } else { 0u64 }) | (if n == nw { 4u64 } else { 0u64 }) | (if w == nw { 8u64 } else { 0u64 })
 }
 
 @inline(always)
@@ -98,7 +107,7 @@ priv fn rice(mut c: Coder, mut buf: [u8], mut state: u32, d: u32, enc: bool) -> 
 @overflow(wrap)
 priv fn join(r: u32, g: u32, b: u32) -> u32 { (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | BLACK }
 
-@inline(never)
+@inline(always)
 @overflow(wrap)
 priv fn literal(mut c: Coder, mut buf: [u8], mut m: Model, px: u32, w: u32, n: u32, nw: u32, enc: bool) -> u32 {
     let r0 = median(w & 255, n & 255, nw & 255)
@@ -137,23 +146,52 @@ priv fn photo(mut c: Coder, mut buf: [u8], mut m: Model, px: u32, w: u32, n: u32
     join(r0 + r + g, g0 + g, b0 + b + g)
 }
 
-// One pixel from what is around it. `no` is a colour it cannot be, 0 for none.
-@inline(never)
+// One pixel from what is around it. `no` is a colour it cannot be, 0 for none. The
+// first guess is right five times out of six, so that way stays short and in line.
+@inline(always)
 @overflow(wrap)
-priv fn pixel(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], px: u32, ww: u32, w: u32, n: u32, nw: u32, ne: u32, no: u32, enc: bool) -> u32 {
-    let t = context(ww, w, n, nw, ne)
+priv fn pixel(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], px: u32, h: u64, q: u64, w: u32, n: u32, nw: u32, no: u32, enc: bool) -> u32 {
+    let t = (h >> SHIFT) * 2
     let one = seen[t]
-    let a = one | BLACK
-    let b = seen[t + 1] | BLACK
-    let sure = (one >> 24).to_u64()
-    let q = (if w == n { 1u64 } else { 0u64 }) | (if n == ne { 2u64 } else { 0u64 }) | (if n == nw { 4u64 } else { 0u64 }) | (if w == nw { 8u64 } else { 0u64 })
-    let at = (sure * 16 + q) & 63
-    if a != no && bit(mut c, mut buf, mut m.first[at], px == a, enc) {
-        if sure < 3 { seen[t] = one + 0x1000000 }
+    let tag = ((h >> (SHIFT - 6)) & 63).to_u32() << 26
+    let two = seen[t + 1]
+    let known = (one ^ tag) < 0x4000000
+    let back = (two ^ tag) < 0x4000000
+    let hit = if known { one } else if back { two } else { (if w == nw { n } else { w }) & 0xffffff }
+    let a = hit | BLACK
+    let sure = (hit >> 24) & 3
+    if a != no && bit(mut c, mut buf, mut m.first[(sure.to_u64() * 16 + q) & 63], px == a, enc) {
+        if !known { seen[t + 1] = one; seen[t] = (if sure < 3 { (hit & 0x3ffffff) + 0x1000000 } else { hit & 0x3ffffff }) | tag } else if sure < 3 { seen[t] = one + 0x1000000 }
         return a
     }
+    // Through a copy: then `c` itself never has to be in memory.
+    let far = c
+    let more = q | (sure.to_u64() << 4) | ((if known { 1u64 } else { 0u64 }) << 6) | ((if back { 1u64 } else { 0u64 }) << 7)
+    let got = if enc { other_out(mut far, mut buf, mut m, mut seen, px, w, n, nw, no, t, more, a, tag) } else { other_in(mut far, mut buf, mut m, mut seen, w, n, nw, no, t, more, a, tag) }
+    c = far
+    got
+}
+
+@inline(never)
+priv fn other_out(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], px: u32, w: u32, n: u32, nw: u32, no: u32, t: u64, more: u64, a: u32, tag: u32) -> u32 {
+    other(mut c, mut buf, mut m, mut seen, px, w, n, nw, no, t, more, a, tag, true)
+}
+
+@inline(never)
+priv fn other_in(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], w: u32, n: u32, nw: u32, no: u32, t: u64, more: u64, a: u32, tag: u32) -> u32 {
+    other(mut c, mut buf, mut m, mut seen, 0, w, n, nw, no, t, more, a, tag, false)
+}
+
+// Not the first guess, or that was `no`.
+@inline(always)
+@overflow(wrap)
+priv fn other(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], px: u32, w: u32, n: u32, nw: u32, no: u32, t: u64, more: u64, a: u32, tag: u32, enc: bool) -> u32 {
+    let q = more & 15
+    let one = seen[t]
+    let two = seen[t + 1]
+    let b = (if (more & 64) != 0 { two } else { one }) | BLACK
     let got = 0u32
-    if b != no && b != a && bit(mut c, mut buf, mut m.second[at], px == b, enc) {
+    if b != no && b != a && bit(mut c, mut buf, mut m.second[more & 63], px == b, enc) {
         got = b
     } else if w != no && w != a && w != b && bit(mut c, mut buf, mut m.near[q], px == w, enc) {
         got = w
@@ -161,26 +199,26 @@ priv fn pixel(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], px: u3
         got = n
     } else {
         let i = if enc { slot(px, 8) } else { 0u64 }
-        if bit(mut c, mut buf, mut m.cached, enc && m.cache[i] == px, enc) {
+        if bit(mut c, mut buf, mut m.cached, enc && m.cache[i & 255] == px, enc) {
             i = plain(mut c, mut buf, i, 8, enc)
             got = m.cache[i & 255] | BLACK
         } else {
             got = literal(mut c, mut buf, mut m, px, w, n, nw, enc)
-            m.cache[slot(got, 8)] = got
+            m.cache[slot(got, 8) & 255] = got
         }
     }
-    // The newest colour first, the one before it second. Two top bits count hits.
+    // The newest colour first, what was guessed before it second.
     if got != a {
-        seen[t + 1] = one & 0xffffff
-        seen[t] = got & 0xffffff
-    } else if sure < 3 {
-        seen[t] = one + 0x1000000
+        seen[t + 1] = if (more & 192) == 128 { two } else { one }
+        seen[t] = (got & 0xffffff) | 0x1000000 | tag
     }
     got
 }
 
+const SHIFT: u64 = 48
+
 // How many of `most` pixels a run covers, when it is not all: 0 <= v < most.
-@inline(never)
+@inline(always)
 @overflow(wrap)
 priv fn length(mut c: Coder, mut buf: [u8], mut m: Model, most: u64, v: u64, enc: bool) -> u64 {
     let top = log2(most)
@@ -197,3 +235,9 @@ priv fn length(mut c: Coder, mut buf: [u8], mut m: Model, most: u64, v: u64, enc
     }
     r - 1
 }
+
+@inline(never)
+priv fn length_out(mut c: Coder, mut buf: [u8], mut m: Model, most: u64, v: u64) -> u64 { length(mut c, mut buf, mut m, most, v, true) }
+
+@inline(never)
+priv fn length_in(mut c: Coder, mut buf: [u8], mut m: Model, most: u64) -> u64 { length(mut c, mut buf, mut m, most, 0, false) }

@@ -47,12 +47,12 @@ priv fn motion(mut e: Encoder, changed: u64) {
     std.slice.fill(mut e.votes, 0)
     let any = false
     let row = e.s.row
-    // Of a large change every other column of the old picture and fewer rows of
+    // Of a large change every other square of the old picture and fewer rows of
     // the new one will do: even a small part that went its own way has enough votes.
     let large = changed > 9000
     for sy in 0..e.s.down { for sx in 0..e.s.across {
         if e.s.squares[(sy + 1) * (e.s.across + 1) + sx + 1] != 2 { continue }
-        if large && (sx & 1) != 0 { continue }
+        if large && ((sx + sy) & 1) != 0 { continue }
         let b = if sy * 64 + 68 <= e.s.h { sy * 64 + 64 } else if e.s.h >= sy * 64 + 4 { e.s.h - 3 } else { continue }
         let r = if sx * 64 + 72 <= e.s.w { sx * 64 + 64 } else if e.s.w >= sx * 64 + 8 { e.s.w - 7 } else { continue }
         for y in sy * 64..b { for four in sx * 16..(r + 3) / 4 {
@@ -106,14 +106,93 @@ priv fn motion(mut e: Encoder, changed: u64) {
           }
         } }
     } }
+    elect(mut e)
+}
+
+// Turns the votes into movements, most votes first, leaving out those already there.
+@overflow(wrap)
+priv fn elect(mut e: Encoder) {
     while e.s.count < MOVES {
         let best = 0u64
         let most = 2u32
         for i in 0..256u64 { if e.votes[i * 2 + 1] > most { most = e.votes[i * 2 + 1]; best = i } }
         if most == 2 { return }
         let far = e.votes[best * 2].to_u64()
-        e.s.moves[e.s.count & 7] = Move { dx: (far & 8191).to_i64() - 4096, dy: (far >> 13).to_i64() - 4096 }
+        let m = Move { dx: (far & 8191).to_i64() - 4096, dy: (far >> 13).to_i64() - 4096 }
         e.votes[best * 2 + 1] = 0
+        let there = false
+        for k in 1..e.s.count { if e.s.moves[k & 7].dx == m.dx && e.s.moves[k & 7].dy == m.dy { there = true } }
+        if there { continue }
+        e.s.moves[e.s.count & 7] = m
         e.s.count += 1
     }
+}
+
+// Eight pixels as one number.
+@inline(always)
+@overflow(wrap)
+priv fn eight(p: [u32], i: u64, a: simd<u32, 4>, b: simd<u32, 4>) -> u32 {
+    std.simd.u32x4.reduce_add(std.simd.u32x4.load_slice(p, i) * a + std.simd.u32x4.load_slice(p, i + 4) * b)
+}
+
+// Scrolling, cheaply: one strip of eight pixels in every column of squares, looked up
+// at the same x only. Four rows make a patch, taken where a row differs from the one above.
+// False if too few of the new patches agree on where they came from.
+@overflow(wrap)
+priv fn scrolled(mut e: Encoder, changed: u64) -> bool {
+    let apart = if changed > 2000 { 3u64 } else { 1u64 }
+    let asked = 0u64
+    std.slice.fill(mut e.hash, 0)
+    std.slice.fill(mut e.votes, 0)
+    let row = e.s.row
+    let a = std.simd.u32x4.from_array([0x9e3779b1, 0x85ebca77, 0xc2b2ae3d, 0x27d4eb2f])
+    let b = std.simd.u32x4.from_array([0x165667b1, 0xd3a2646d, 0xfd7046c5, 0xb55a4f09])
+    for sx in 0..e.s.across {
+        let x = sx * 64 + 24
+        if x + 8 > e.s.w || sx % apart != 0 { continue }
+        for new in 0..2u64 {
+            for sy in 0..e.s.down {
+                if e.s.squares[(sy + 1) * (e.s.across + 1) + sx + 1] != 2 { continue }
+                let end = if sy * 64 + 64 <= e.s.h { sy * 64 + 64 } else { e.s.h }
+                let h3 = 0u32
+                let h2 = 0u32
+                let h1 = 0u32
+                let before = 0u32
+                for y in sy * 64..end {
+                    let i = (y + 1) * row + 2 + x
+                    let h = if new == 0 { eight(e.old, i, a, b) } else { eight(e.now, i, a, b) }
+                    // The patch is rows y - 3 to y; `before` is the row above it.
+                    if y >= sy * 64 + 4 && before != h3 {
+                        let all = (((h3 * 0x9e3779b1 ^ (h2 >> 3)) * 0x85ebca77 ^ (h1 >> 5)) * 0xc2b2ae3d ^ (h >> 7) ^ h + sx.to_u32()) * 0x27d4eb2f | 1
+                        let k = (all >> 19).to_u64()
+                        asked += new
+                        if new == 0 {
+                            e.spot[k] = if e.hash[k] == all { std.u32.MAX } else { y.to_u32() }
+                            e.hash[k] = all
+                        } else if e.hash[k] == all && e.spot[k] != std.u32.MAX && e.spot[k].to_u64() != y {
+                            let far = ((e.spot[k].to_u64() + 4096 - y) * 8192 + 4096).to_u32()
+                            let q = slot(far, 8)
+                            for _ in 0..4u64 {
+                                if e.votes[q * 2 + 1] == 0 || e.votes[q * 2] == far {
+                                    e.votes[q * 2] = far
+                                    e.votes[q * 2 + 1] += 1
+                                    break
+                                }
+                                q = (q + 1) & 255
+                            }
+                        }
+                    }
+                    before = h3
+                    h3 = h2
+                    h2 = h1
+                    h1 = h
+                }
+            }
+        }
+    }
+    let most = 0u32
+    for i in 0..256u64 { if e.votes[i * 2 + 1] > most { most = e.votes[i * 2 + 1] } }
+    if most.to_u64() * 5 < asked { return false }
+    elect(mut e)
+    e.s.count > 1
 }

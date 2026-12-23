@@ -37,13 +37,15 @@ the tools in `tools/` measure both in the same way.
 - [x] Review of the tile packer, and repairs: 810,000 hostile squares, no wrong pixel
 - [ ] A cure for the lag while this Mac downloads something, see below
 - [x] A codec of our own that remembers the last picture: `blood/codec`
-- [ ] The packer smaller and faster
 
 ## Next
 
 - [ ] Replace the Swift version once the Blood one is ahead or level everywhere
 - [x] Push it to the fork, with the comparison, losses included: see the README
-- [ ] The codec on the processor: half the time while scrolling, and new pages on a fast connection
+- [x] The codec on the processor: less than half the instructions while scrolling, a third of the data
+- [ ] New pages on a fast connection: 13.7 ms against 10.8 in Swift
+- [ ] A film that starts as the page opens: its first second stutters
+- [ ] When the video chip stalls: small JPEG pieces instead of a software encoder, see below
 - [ ] Offer it to the original project
 - [ ] Send what we learned to the Blood project: each with a small program that shows it. They take issues, not outside pull requests
 - [ ] More screens: the old Intel Mac, a Raspberry Pi
@@ -64,6 +66,12 @@ the tools in `tools/` measure both in the same way.
 - Counting pictures to decide when to try exact pixels again: fine in tests at 60 a second, half a minute on a calm screen. It is a time now.
 - Starting Apple's video encoder first: everything waited 300 ms for it. It starts on its own thread, after the picture.
 - The search for movement looked at pixels one by one: 9 ms for a page. Four at once, without the flat parts, and fewer samples of large changes: 5 ms, same size.
+- Remembering two colours for every neighbourhood, each with a short tag: a third less data for tabs, a fifth less for first pages, at the same speed. A bigger table without tags did not help.
+- Keeping the coder in registers, new content in its own function, and one multiplication per colour carried along with the neighbours: that is where the speed came from.
+- When the video chip stalls (tried in Swift): pictures as small JPEG pieces beat the switch to a software encoder in all four tests, 22 to 26 ms against 32 to 39, and the slowest one in twenty two to three times quicker. It costs more data waiting to go out. Not in the Blood version yet.
+- Slow starts of up to 8.5 seconds, 4 of 20 in the Swift version on weak Wi-Fi. Not seen in Blood: 0.5 seconds at most in 36 starts.
+- Installing without starting the app again: the screen stayed dark. `build.sh --install` now reopens it if it was running.
+- Two series of measurements at once share one lock and take twice as long. One at a time.
 - Sharing one port between IPv4 and IPv6: macOS then refuses the mark. IPv4 only.
 
 More on displays: [docs/macos-virtual-display-findings.md](docs/macos-virtual-display-findings.md).
