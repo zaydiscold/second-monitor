@@ -1,0 +1,145 @@
+namespace codec
+
+// Both directions go through the same code: `enc` is a constant at every call, so
+// each side keeps only its half. The main stream grows from the front of `buf`,
+// plain bits come from its back.
+pub struct Coder {
+    low: u64 = 0
+    range: u32 = 0xffffffff
+    code: u32 = 0
+    pos: u64 = 0
+    end: u64 = 0
+    back: u64 = 0
+    bits: u64 = 0
+    held: u64 = 0
+    bad: bool = false
+}
+
+@cold
+@overflow(wrap)
+priv fn carry(mut buf: [u8], pos: u64) {
+    let i = pos
+    while i > 0 {
+        i -= 1
+        if i >= buf.len() { continue }
+        buf[i] += 1
+        if buf[i] != 0 { return }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shift_out(mut c: Coder, mut buf: [u8]) {
+    let b = c.low >> 24
+    if b > 255 { carry(mut buf, c.pos) }
+    if c.pos < buf.len() { buf[c.pos] = (b & 255).to_u8() }
+    c.pos += 1
+    c.low = (c.low & 0xffffff) << 8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shift_in(mut c: Coder, buf: [u8]) {
+    let b = if c.pos < buf.len() { buf[c.pos].to_u32() } else { 0u32 }
+    c.pos += 1
+    c.code = (c.code << 8) | b
+}
+
+// One yes or no with probability p / 65536 of yes. p stays within 32..65504, so
+// range never reaches zero: at least 256 * 32 remain, and two shifts restore it.
+@inline(always)
+@overflow(wrap)
+priv fn bit(mut c: Coder, mut buf: [u8], mut p: u16, v: bool, enc: bool) -> bool {
+    let q = p.to_u32()
+    let bound = (c.range >> 16) * q
+    let on = if enc { v } else { c.code < bound }
+    if on {
+        c.range = bound
+        p = (q + ((65504 - q) >> 5)).to_u16()
+    } else {
+        c.range -= bound
+        if enc { c.low += bound.to_u64() } else { c.code -= bound }
+        p = (q - ((q - 32) >> 5)).to_u16()
+    }
+    while c.range < 0x1000000 {
+        c.range = c.range << 8
+        if enc { shift_out(mut c, mut buf) } else { shift_in(mut c, buf) }
+    }
+    on
+}
+
+// n <= 24 plain bits.
+@inline(always)
+@overflow(wrap)
+priv fn plain(mut c: Coder, mut buf: [u8], v: u64, n: u64, enc: bool) -> u64 {
+    if enc {
+        c.bits |= v << c.held
+        c.held += n
+        while c.held >= 8 {
+            c.back += 1
+            if c.back <= buf.len() { buf[buf.len() - c.back] = (c.bits & 255).to_u8() }
+            c.bits = c.bits >> 8
+            c.held -= 8
+        }
+        return v
+    }
+    while c.held < n {
+        c.back += 1
+        if c.back <= buf.len() { c.bits |= buf[buf.len() - c.back].to_u64() << c.held }
+        c.held += 8
+    }
+    let got = c.bits & ((1u64 << n) - 1)
+    c.bits = c.bits >> n
+    c.held -= n
+    got
+}
+
+// Fewest bytes that decode right whatever follows them, then the plain bits moved up behind.
+@overflow(wrap)
+priv fn finish(mut c: Coder, mut buf: [u8]) -> u64 {
+    let mask = 0xffffffu64
+    let v = (c.low + mask) & (std.u64.MAX - mask)
+    if v + mask >= c.low + c.range.to_u64() {
+        mask = 0xffff
+        v = (c.low + mask) & (std.u64.MAX - mask)
+    }
+    c.low = v
+    shift_out(mut c, mut buf)
+    if mask == 0xffff { shift_out(mut c, mut buf) }
+    if c.held > 0 {
+        c.back += 1
+        if c.back <= buf.len() { buf[buf.len() - c.back] = (c.bits & 255).to_u8() }
+    }
+    let n = c.pos + c.back
+    if n > buf.len() { return 0 }
+    // Downwards, so eight at a time never reads what it wrote: the gap is at least
+    // eight, or it goes byte by byte.
+    let from = buf.len() - c.back
+    let gap = from - c.pos
+    let i = 0u64
+    while gap >= 8 && i + 8 <= c.back {
+        std.bytes.store_u64_le_slice(mut buf, c.pos + i, std.bytes.load_u64_le(buf, from + i))
+        i += 8
+    }
+    while i < c.back {
+        buf[c.pos + i] = buf[from + i]
+        i += 1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn start(mut c: Coder, buf: [u8]) {
+    c.end = buf.len()
+    for _ in 0..4u64 { shift_in(mut c, buf) }
+}
+
+// The coder looks ahead two or three bytes at the end, and both streams must meet exactly.
+@overflow(wrap)
+priv fn met(c: Coder) -> bool {
+    let sum = c.pos + c.back
+    sum == c.end + 3 || sum == c.end + 2
+}
+
+// The fixed odds of the first yes or no of a message: "forget everything first".
+const AFRESH: u16 = 64

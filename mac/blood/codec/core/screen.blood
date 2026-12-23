@@ -1,0 +1,364 @@
+namespace codec
+
+const SQUARE: u64 = 64
+const MOST: u64 = 4096
+const COLOURS: u64 = 4096
+
+@derive(Copy)
+pub struct Move { dx: i64 = 0, dy: i64 = 0 }
+
+// The part both ends hold beside the picture: what every 8 pixel block of the
+// current message is, and all that was learned.
+//
+// A picture is pixels of R, G, B, 255 in memory order. A row takes `w + 3` places: two black
+// ones, the pixels, one black one, and there is one black row on top. So all five
+// neighbours of every pixel are there to read.
+pub struct Screen {
+    w: u64
+    h: u64
+    row: u64
+    wide: u64
+    high: u64
+    across: u64
+    down: u64
+    squares: Vec<u8>
+    kinds: Vec<u8>
+    places: Vec<u8>
+    kept: Vec<u8>
+    seen: Vec<u32>
+    turned: Vec<u32>
+    model: Model
+    moves: [Move; 8]
+    count: u64
+}
+
+@overflow(wrap)
+priv fn new_screen(w: u64, h: u64) -> Screen {
+    let wide = (w + 7) / 8
+    let high = (h + 7) / 8
+    let across = (w + 63) / 64
+    let down = (h + 63) / 64
+    Screen {
+        w: w, h: h, row: w + 3, wide: wide, high: high, across: across, down: down,
+        squares: Vec.filled<u8>((across + 1) * (down + 1), 0),
+        kinds: Vec.filled<u8>((wide + 1) * (high + 1), 0),
+        places: Vec.filled<u8>((wide + 1) * (high + 1), 0),
+        kept: Vec.filled<u8>(wide + 1, 0),
+        seen: Vec.filled<u32>(65536, 0),
+        turned: Vec.filled<u32>(COLOURS * 2, 0),
+        model: new_model(), moves: [Move {}; 8], count: 1,
+    }
+}
+
+// Places in a picture with its black edges.
+@overflow(wrap)
+priv fn room(s: Screen) -> u64 { s.row * (s.h + 1) }
+
+priv fn forget(mut s: Screen) {
+    s.model = new_model()
+    std.slice.fill(mut s.seen, 0)
+    std.slice.fill(mut s.turned, 0)
+}
+
+// Whether the block lies inside the picture before the movement too.
+@inline(always)
+@overflow(wrap)
+priv fn inside(s: Screen, bx: u64, by: u64, m: Move) -> bool {
+    let x = (bx * 8).to_i64()
+    let y = (by * 8).to_i64()
+    let w = s.w.to_i64()
+    let h = s.h.to_i64()
+    let r = if x + 8 < w { x + 8 } else { w }
+    let b = if y + 8 < h { y + 8 } else { h }
+    x + m.dx >= 0 && y + m.dy >= 0 && r + m.dx <= w && b + m.dy <= h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tree(mut c: Coder, mut buf: [u8], mut p: [u16; 8], v: u64, enc: bool) -> u64 {
+    let i = 1u64
+    for k in 0..3u64 {
+        let one = bit(mut c, mut buf, mut p[i & 7], ((v >> (2 - k)) & 1) == 1, enc)
+        i = i * 2 + (if one { 1u64 } else { 0u64 })
+    }
+    i - 8
+}
+
+@inline(always)
+priv fn one(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+// The movements, then every square, then the blocks of mixed squares.
+@inline(always)
+@overflow(wrap)
+priv fn map(mut c: Coder, mut buf: [u8], mut s: Screen, enc: bool) {
+    let n = 1u64
+    while n < MOVES && bit(mut c, mut buf, mut s.model.more[n & 7], n < s.count, enc) {
+        let m = s.moves[n & 7]
+        let dx = plain(mut c, mut buf, (m.dx + 4096).to_u64(), 13, enc).to_i64() - 4096
+        let dy = plain(mut c, mut buf, (m.dy + 4096).to_u64(), 13, enc).to_i64() - 4096
+        if !enc { s.moves[n & 7] = Move { dx: dx, dy: dy } }
+        n += 1
+    }
+    s.count = n
+    let line = s.across + 1
+    let step = s.wide + 1
+    for sy in 0..s.down {
+        for sx in 0..s.across {
+            let at = (sy + 1) * line + sx + 1
+            let l = s.squares[at - 1].to_u64()
+            let u = s.squares[at - line].to_u64()
+            if !bit(mut c, mut buf, mut s.model.square[(one(l != 0) + one(u != 0) * 2) & 3], s.squares[at] != 0, enc) {
+                if !enc { s.squares[at] = 0 }
+                continue
+            }
+            let x0 = sx * 8
+            let y0 = sy * 8
+            let x1 = if x0 + 8 < s.wide { x0 + 8 } else { s.wide }
+            let y1 = if y0 + 8 < s.high { y0 + 8 } else { s.high }
+            let first = (y0 + 1) * step + x0 + 1
+            let v = s.places[first].to_u64()
+            let whole = enc
+            if enc {
+                for by in y0..y1 {
+                    for bx in x0..x1 {
+                        let i = (by + 1) * step + bx + 1
+                        if s.kinds[i] != COPY || s.places[i].to_u64() != v { whole = false }
+                    }
+                }
+            }
+            whole = bit(mut c, mut buf, mut s.model.whole[(l + 3 * u) & 15], whole, enc)
+            s.squares[at] = if whole { 1 } else { 2 }
+            if whole {
+                let guess = if l != 0 { s.places[first - 1].to_u64() } else if u != 0 { s.places[first - step].to_u64() } else { 0u64 }
+                if n > 1 {
+                    if bit(mut c, mut buf, mut s.model.whole_move, v == guess, enc) {
+                        v = guess
+                    } else {
+                        v = tree(mut c, mut buf, mut s.model.move_tree, v, enc)
+                    }
+                } else { v = 0 }
+                if v >= n { c.bad = true; return }
+                if !enc {
+                    for by in y0..y1 {
+                        for bx in x0..x1 {
+                            let i = (by + 1) * step + bx + 1
+                            s.kinds[i] = COPY
+                            s.places[i] = v.to_u8()
+                        }
+                    }
+                }
+                if v != 0 && !enc {
+                    for by in y0..y1 { for bx in x0..x1 { if !inside(s, bx, by, s.moves[v & 7]) { c.bad = true } } }
+                    if c.bad { return }
+                }
+                continue
+            }
+            for by in y0..y1 {
+                for bx in x0..x1 {
+                    let i = (by + 1) * step + bx + 1
+                    let lk = s.kinds[i - 1]
+                    let uk = s.kinds[i - step]
+                    let k = s.kinds[i]
+                    let near = one(lk == COPY) + one(uk == COPY) * 2 + one(s.kinds[i - step - 1] == COPY) * 4
+                    if bit(mut c, mut buf, mut s.model.copied[near & 7], k == COPY, enc) {
+                        k = COPY
+                    } else {
+                        let t = lk.to_u64() * 15 + uk.to_u64() * 3
+                        k = if bit(mut c, mut buf, mut s.model.kind[t % 80], k == NEW, enc) { NEW }
+                            else if bit(mut c, mut buf, mut s.model.kind[(t + 1) % 80], k == REFINE, enc) { REFINE }
+                            else if bit(mut c, mut buf, mut s.model.kind[(t + 2) % 80], k == PHOTO, enc) { PHOTO }
+                            else { REMAP }
+                    }
+                    let place = 0u64
+                    if n > 1 && k != NEW && k != PHOTO {
+                        place = s.places[i].to_u64()
+                        let up = s.places[i - step].to_u64()
+                        let left = if lk == NEW || lk == PHOTO { up } else { s.places[i - 1].to_u64() }
+                        if bit(mut c, mut buf, mut s.model.same_move[one(k != COPY) + one(left == up) * 2], place == left, enc) {
+                            place = left
+                        } else {
+                            place = tree(mut c, mut buf, mut s.model.move_tree, place, enc)
+                        }
+                        if place >= n || (!enc && place != 0 && !inside(s, bx, by, s.moves[place & 7])) { c.bad = true; return }
+                    }
+                    if !enc {
+                        s.kinds[i] = k
+                        s.places[i] = place.to_u8()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One pixel row of a run of coded blocks. Pixel x of the run is at `at + x`, its
+// block is `block + x / 8`. When encoding, the picture holds the new content and
+// the old one is in `old`; when decoding, `old` is empty and the moved old content
+// lies where the new one goes.
+@inline(always)
+@overflow(wrap)
+priv fn stretch(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], mut turned: [u32], mut pic: [u32], old: [u32], kinds: [u8], places: [u8], mut kept: [u8],
+    moved: [i64; 8], up: u64, at: u64, block: u64, first: u64, n: u64, enc: bool) {
+    let x = 0u64
+    while x < n {
+        let kind = kinds[block + (x >> 3)]
+        let to = (x | 7) + 1
+        while to < n && kinds[block + (to >> 3)] == kind { to += 8 }
+        if to > n { to = n }
+        if kind == NEW {
+            while x < to {
+                let i = at + x
+                let w = pic[i - 1]
+                let t = i - up
+                let nn = pic[t]
+                let nw = pic[t - 1]
+                let ne = pic[t + 1]
+                if w != nn || nn != nw || nn != ne {
+                    pic[i] = pixel(mut c, mut buf, mut m, mut seen, pic[i], pic[i - 2], w, nn, nw, ne, 0, enc)
+                    x += 1
+                    continue
+                }
+                // Flat: the longest stretch over which it stays so, then how much of it holds.
+                let most = 1u64
+                let left = to - x
+                let v = std.simd.u32x4.splat(w)
+                while most + 4 <= left && std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(pic, t + most + 1) == v) == 15 { most += 4 }
+                while most < left && pic[t + most + 1] == w { most += 1 }
+                let run = 0u64
+                if enc {
+                    while run + 4 <= most && std.simd.boolx4.bitmask(std.simd.u32x4.load_slice(pic, i + run) == v) == 15 { run += 4 }
+                    while run < most && pic[i + run] == w { run += 1 }
+                }
+                let top = log2(most)
+                if bit(mut c, mut buf, mut m.run_all[(if top > 7 { 7u64 } else { top }) & 7], run == most, enc) {
+                    if !enc {
+                        let k = 0u64
+                        while k + 4 <= most {
+                            std.simd.u32x4.store_slice(v, mut pic, i + k)
+                            k += 4
+                        }
+                        while k < most {
+                            pic[i + k] = w
+                            k += 1
+                        }
+                    }
+                    x += most
+                    continue
+                }
+                run = length(mut c, mut buf, mut m, most, run, enc)
+                if run >= most {
+                    c.bad = true
+                    return
+                }
+                if !enc { for k in 0..run { pic[i + k] = w } }
+                let e = i + run
+                pic[e] = pixel(mut c, mut buf, mut m, mut seen, pic[e], w, w, w, w, pic[e - up + 1], w, enc)
+                x += run + 1
+            }
+        } else if kind == PHOTO {
+            while x < to {
+                let i = at + x
+                let t = i - up
+                pic[i] = photo(mut c, mut buf, mut m, pic[i], pic[i - 1], pic[t], pic[t - 1], pic[t + 1], enc)
+                x += 1
+            }
+        } else {
+            let turn = kind == REMAP
+            while x < to {
+                let b = block + (x >> 3)
+                let f = first + (x >> 3)
+                let e = if x + 8 < to { x + 8 } else { to }
+                let shift = if enc { moved[(places[b] & 7).to_u64()] } else { 0i64 }
+                let near = (kept[f + 1] & 1).to_u64() + (if x > 0 { (kept[f] & 1).to_u64() * 2 } else { 0u64 })
+                let same = enc
+                if enc {
+                    for k in x..e {
+                        let r = old[((at + k).to_i64() + shift).to_u64()]
+                        if turn { r = turned_to(turned, r) }
+                        if pic[at + k] != r { same = false }
+                    }
+                }
+                same = bit(mut c, mut buf, mut m.chunk[(near + one(turn) * 4) & 7], same, enc)
+                kept[f + 1] = if same { 1 } else { 0 }
+                if same {
+                    if turn && !enc { for k in x..e { pic[at + k] = turned_to(turned, pic[at + k]) } }
+                    x = e
+                    continue
+                }
+                let past = 1u64
+                while x < e {
+                    let i = at + x
+                    let was = if enc { old[(i.to_i64() + shift).to_u64()] } else { pic[i] }
+                    let r = if turn { turned_to(turned, was) } else { was }
+                    let t = i - up
+                    let w = pic[i - 1]
+                    let nn = pic[t]
+                    let nw = pic[t - 1]
+                    let ne = pic[t + 1]
+                    let q = (past & 3) | one(r == w) * 4 | one(r == nn) * 8 | one(w == nn && nn == ne && nn == nw) * 16
+                    x += 1
+                    if bit(mut c, mut buf, mut m.kept[q & 31], pic[i] == r, enc) {
+                        pic[i] = r
+                        past = past * 2 + 1
+                        continue
+                    }
+                    past = past * 2
+                    let got = pixel(mut c, mut buf, mut m, mut seen, pic[i], pic[i - 2], w, nn, nw, ne, r, enc)
+                    pic[i] = got
+                    if turn {
+                        let j = slot(was, 12) * 2
+                        turned[j] = was
+                        turned[j + 1] = got
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The colour an old one became, itself if nothing is known.
+@inline(always)
+@overflow(wrap)
+priv fn turned_to(turned: [u32], r: u32) -> u32 {
+    let j = slot(r, 12) * 2
+    if turned[j] == r { turned[j + 1] } else { r }
+}
+
+// All coded pixels, row by row. Stops early once the message is over `limit`.
+@inline(always)
+@overflow(wrap)
+priv fn rows(mut c: Coder, mut buf: [u8], mut s: Screen, mut pic: [u32], old: [u32], limit: u64, enc: bool) {
+    let from = [0u16; 512]
+    let till = [0u16; 512]
+    let moved = [0i64; 8]
+    for k in 0..s.count { moved[k & 7] = s.moves[k & 7].dy * s.row.to_i64() + s.moves[k & 7].dx }
+    let step = s.wide + 1
+    let line = s.across + 1
+    for by in 0..s.high {
+        let n = 0u64
+        let base = (by + 1) * step + 1
+        let sq = (by / 8 + 1) * line + 1
+        let open = false
+        for sx in 0..s.across {
+            if s.squares[sq + sx] != 2 { open = false; continue }
+            let x1 = if sx * 8 + 8 < s.wide { sx * 8 + 8 } else { s.wide }
+            for bx in sx * 8..x1 {
+                if s.kinds[base + bx] == COPY { open = false; continue }
+                if !open { from[n & 511] = bx.to_u16(); n += 1; open = true }
+                till[(n - 1) & 511] = (bx + 1).to_u16()
+                s.kept[bx + 1] = 0
+            }
+        }
+        if n == 0 { continue }
+        let y1 = if by * 8 + 8 < s.h { by * 8 + 8 } else { s.h }
+        for y in by * 8..y1 {
+            for k in 0..n {
+                let a = from[k & 511].to_u64()
+                let z = till[k & 511].to_u64() * 8
+                if z > s.w { z = s.w }
+                stretch(mut c, mut buf, mut s.model, mut s.seen, mut s.turned, mut pic, old, s.kinds, s.places, mut s.kept, moved, s.row, (y + 1) * s.row + 2 + a * 8, base + a, a, z - a * 8, enc)
+            }
+        }
+        if c.bad || c.pos + c.back > limit { c.bad = true; return }
+    }
+}

@@ -1,0 +1,40 @@
+namespace codec_native
+
+// For C and Swift. A key is one encoder or decoder; use each from one thread at a time.
+
+@export("codec_encoder_new")
+pub fn encoder_new(w: u64, h: u64) -> u64 {
+    match codec.new_encoder(w, h) { .Some(e) => std.hot.box_new_shared(move e), .None => 0 }
+}
+
+@export("codec_encoder_drop")
+pub fn encoder_drop(key: u64) { std.hot.box_drop<codec.Encoder>(key) }
+
+@export("codec_encoder_reset")
+pub fn encoder_reset(key: u64) {
+    let e = std.hot.box_take<codec.Encoder>(key)
+    defer std.hot.box_put(key, move e)
+    codec.reset(mut e)
+}
+
+@export("codec_encode")
+pub fn encode(key: u64, src: [u8], stride: u64, rects: [u32], limit: u64, mut out: [u8]) -> u64 {
+    let e = std.hot.box_take<codec.Encoder>(key)
+    defer std.hot.box_put(key, move e)
+    codec.encode(mut e, src, stride, rects, limit, mut out)
+}
+
+@export("codec_decoder_new")
+pub fn decoder_new(w: u64, h: u64) -> u64 {
+    match codec.new_decoder(w, h) { .Some(d) => std.hot.box_new_shared(move d), .None => 0 }
+}
+
+@export("codec_decoder_drop")
+pub fn decoder_drop(key: u64) { std.hot.box_drop<codec.Decoder>(key) }
+
+@export("codec_decode")
+pub fn decode(key: u64, mut message: [u8], mut picture: [u32], mut rects: [u32]) -> i32 {
+    let d = std.hot.box_take<codec.Decoder>(key)
+    defer std.hot.box_put(key, move d)
+    codec.decode(mut d, mut message, mut picture, mut rects)
+}

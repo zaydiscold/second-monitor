@@ -24,3 +24,14 @@ Found while building the Mac host. Reproduce with `SM_DISPLAY=1 swift test --fil
   the first byte (0x16 is TLS) and adds TLS with `prependApplicationProtocol`. `passThroughInput` loses the bytes
   already looked at; they have to be delivered with `deliverInputNoCopy`.
 - Tailscale Serve takes 8443 on its own address only. That is enough to make a listener on all addresses fail.
+
+## Delay is mostly the radio
+
+Measured 2026-12-22 on the same desk, app idle, `ping` to the router:
+
+| | average | worst |
+|---|---|---|
+| 2.4 GHz, channel 4, 20 MHz | 23 to 30 ms | 109 to 203 ms |
+
+The app itself adds 0.5 to 11 ms (no network, 1920 pixels wide, 60 Hz). A picture cannot arrive sooner than
+the radio lets it, so 5 GHz or a cable does more than any code. The app warns when the Mac is on 2.4 GHz.

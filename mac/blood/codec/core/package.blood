@@ -1,0 +1,5 @@
+/// The screen codec: exact pictures as small messages. ../STATUS.md says how to use it.
+Package {
+    name: "codec"
+    version: "0.1.0"
+}

@@ -1,0 +1,43 @@
+namespace tiles
+
+@overflow(wrap)
+priv fn convert(src: [u8], stride: u64, row: u64, h: u64, mut dst: [u8]) {
+    for y in 0..h {
+        let i = y * stride
+        let j = y * row
+        convert_row(src[i..i + row], mut dst[j..j + row])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn convert_row(s: [u8], mut target: [u8]) {
+    let row = s.len()
+    if row != target.len() { return }
+    let order = std.simd.u8x16.from_array([2,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15])
+    let opaque = std.simd.u8x16.from_array([0,0,0,255,0,0,0,255,0,0,0,255,0,0,0,255])
+    let x = 0u64
+    while row >= 64 && x <= row - 64 {
+        let a = std.simd.u8x16.load(s, x)
+        let b = std.simd.u8x16.load(s, x + 16)
+        let c = std.simd.u8x16.load(s, x + 32)
+        let d = std.simd.u8x16.load(s, x + 48)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a, order) | opaque, mut target, x)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(b, order) | opaque, mut target, x + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(c, order) | opaque, mut target, x + 32)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(d, order) | opaque, mut target, x + 48)
+        x += 64
+    }
+    while row >= 16 && x <= row - 16 {
+        let a = std.simd.u8x16.load(s, x)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a, order) | opaque, mut target, x)
+        x += 16
+    }
+    while x < row {
+        target[x] = s[x + 2]
+        target[x + 1] = s[x + 1]
+        target[x + 2] = s[x]
+        target[x + 3] = 255
+        x += 4
+    }
+}

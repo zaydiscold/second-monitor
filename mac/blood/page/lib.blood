@@ -1,0 +1,13 @@
+namespace page
+
+/// Unpacks one tile (raw deflate, RFC 1951) into `out`. The page asks for exactly
+/// the tile's size: anything damaged, short or too long gives 0.
+@export("sm_unpack")
+pub fn sm_unpack(src: [u8], mut out: [u8]) -> u32 { unpack(src, mut out) }
+
+pub fn unpack(src: [u8], mut out: [u8]) -> u32 {
+    match (try std.compress.deflate.inflate_raw(src, out.len())) {
+        .Ok(got) if got.len() == out.len() => std.slice.copy_bytes(mut out, got).to_u32()
+        _ => 0
+    }
+}

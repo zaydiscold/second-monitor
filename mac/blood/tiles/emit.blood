@@ -1,0 +1,135 @@
+namespace tiles
+
+@derive(Copy)
+priv struct Writer {
+    tail: u64 = 0
+    count: u64 = 0
+    pos: u64 = 0
+}
+
+// Up to 56 new bits and seven carried bits. The last store can be short.
+@inline(always)
+@overflow(wrap)
+priv fn put(mut wr: Writer, mut dst: [u8], value: u64, width: u64) {
+    let bits = wr.tail | (value << wr.count)
+    let n = wr.count + width
+    let pos = wr.pos
+    if pos + 8 <= dst.len() {
+        std.bytes.store_u64_le_slice(mut dst, pos, bits)
+    } else {
+        let i = pos
+        while i < dst.len() {
+            dst[i] = (bits >> ((i - pos) << 3)).to_u8()
+            i += 1
+        }
+    }
+    wr.tail = bits >> (n & 56)
+    wr.count = n & 7
+    wr.pos = pos + (n >> 3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn code(mut wr: Writer, mut dst: [u8], c: u32) {
+    put(mut wr, mut dst, (c >> 8).to_u64(), (c & 255).to_u64())
+}
+
+@overflow(wrap)
+priv fn header(mut wr: Writer, mut dst: [u8], lens: [u8], nl: u64, nd: u64) {
+    let runs = Runs { words: [0u32; 320], freq: [0u32; 19], n: 0 }
+    describe(mut runs, lens[..nl])
+    describe(mut runs, lens[288..288 + nd])
+    let widths = [0u8; 19]
+    let table = [0u32; 19]
+    let _ = tree(runs.freq, mut widths, 7)
+    canonical(widths, mut table)
+    let order = [16u8,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+    let nc = 19u64
+    while nc > 4 && widths[order[nc - 1].to_u64()] == 0 { nc -= 1 }
+    put(mut wr, mut dst, 5 | ((nl - 257) << 3) | ((nd - 1) << 8) | ((nc - 4) << 13), 17)
+    for i in 0..nc {
+        put(mut wr, mut dst, widths[order[i].to_u64()].to_u64(), 3)
+    }
+    for i in 0..runs.n {
+        let run = runs.words[i].to_u64()
+        let c = table[run & 255].to_u64()
+        let n = c & 255
+        put(mut wr, mut dst, (c >> 8) | ((run >> 16) << n), n + ((run >> 8) & 255))
+    }
+}
+
+@overflow(wrap)
+priv fn cost(freq: [u32], lens: [u8]) -> u64 {
+    let bits = 0u64
+    for i in 0..318u64 {
+        bits += freq[i].to_u64() * lens[i].to_u64()
+    }
+    bits
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn emit(buf: [u8], n: u64, end: u64, freq: [u32], extra: u64, mut dst: [u8]) -> u64 {
+    let lens = [0u8; 320]
+    let nl = tree(freq[..286], mut lens[..286], 14)
+    let nd = tree(freq[288..318], mut lens[288..318], 14)
+    let wr = Writer {}
+    header(mut wr, mut dst, lens, nl, nd)
+    let bits = wr.pos * 8 + wr.count + cost(freq, lens) + extra
+    // Only price a second tree on small payloads.
+    if bits < 4096 {
+        let fixed = [8u8; 320]
+        std.slice.fill(mut fixed[144..256], 9u8)
+        std.slice.fill(mut fixed[256..280], 7u8)
+        std.slice.fill(mut fixed[288..], 5u8)
+        let small = 3 + cost(freq, fixed) + extra
+        if small <= bits {
+            bits = small
+            wr = Writer {}
+            put(mut wr, mut dst, 3, 3)
+            lens = fixed
+        }
+    }
+    let size = (bits + 7) >> 3
+    if size >= n + 5 * ((n + 65534) / 65535) { return stored(buf[..n], mut dst) }
+    if size > dst.len() { return 0 }
+    let table = [0u32; 320]
+    canonical(lens[..288], mut table[..288])
+    canonical(lens[288..], mut table[288..])
+    let pos = 0u64
+    let t = n + 8
+    while pos < n {
+        let token = if t < end { std.bytes.load_u64_le(buf, t) } else { n - pos }
+        let stop = pos + (token & 0xfffff)
+        // Four codes of at most 14 bits fit beside the carry.
+        while pos + 4 <= stop {
+            let pixel = std.bytes.load_u32_le(buf, pos).to_u64()
+            let a = table[pixel & 255].to_u64()
+            let b = table[(pixel >> 8) & 255].to_u64()
+            let c = table[(pixel >> 16) & 255].to_u64()
+            let d = table[pixel >> 24].to_u64()
+            let lo = (a >> 8) | ((b >> 8) << (a & 255))
+            let hi = (c >> 8) | ((d >> 8) << (c & 255))
+            put(mut wr, mut dst, lo | (hi << ((a + b) & 255)), (a + b + c + d) & 255)
+            pos += 4
+        }
+        while pos < stop {
+            code(mut wr, mut dst, table[buf[pos].to_u64()])
+            pos += 1
+        }
+        if t == end { break }
+        let lc = (token >> 29) & 31
+        let dc = (token >> 34) & 31
+        let l = table[257 + lc].to_u64()
+        let d = table[288 + dc].to_u64()
+        let la = if lc < 8 || lc == 28 { 0u64 } else { (lc >> 2) - 1 }
+        let da = if dc < 4 { 0u64 } else { (dc >> 1) - 1 }
+        let left = (l >> 8) | (((token >> 39) & 31) << (l & 255))
+        let right = (d >> 8) | ((token >> 44) << (d & 255))
+        put(mut wr, mut dst, left | (right << ((l & 255) + la)), ((l + d) & 255) + la + da)
+        pos += (token >> 20) & 511
+        t += 8
+    }
+    code(mut wr, mut dst, table[256])
+    size
+}

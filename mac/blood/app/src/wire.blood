@@ -1,0 +1,73 @@
+/// The binary messages the page understands. Little endian throughout. Each
+/// starts with its WebSocket head, so the whole goes out as it is.
+namespace app
+
+pub fn push_rect(mut d: std.bytes.Bytes, r: Rect) {
+    d.push_u16_le(r.x.to_u16())
+    d.push_u16_le(r.y.to_u16())
+    d.push_u16_le(r.w.to_u16())
+    d.push_u16_le(r.h.to_u16())
+}
+
+/// What goes before `size` bytes of video.
+pub fn video_head(id: u32, key: bool, rects: [Rect], size: u64) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.with_capacity(24 + rects.len() * 8)
+    frame_head(mut d, 2, 8 + rects.len() * 8 + size)
+    d.push_byte(1)
+    d.push_byte(if key { 1 } else { 0 })
+    d.push_u16_le(rects.len().to_u16())
+    d.push_u32_le(id)
+    for r in rects { push_rect(mut d, r) }
+    d
+}
+
+/// What goes before `total` bytes of packed squares. `sizes` has four bytes for each.
+pub fn tiles_head(id: u32, refine: bool, photo: bool, rects: [Rect], sizes: [u8], total: u64) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.with_capacity(24 + rects.len() * 12)
+    frame_head(mut d, 2, 8 + rects.len() * 12 + total)
+    d.push_byte(2)
+    d.push_byte((if refine { 1u8 } else { 0u8 }) | (if photo { 2u8 } else { 0u8 }))
+    d.push_u16_le(rects.len().to_u16())
+    d.push_u32_le(id)
+    for i in 0..rects.len() {
+        push_rect(mut d, rects[i])
+        d.push_bytes(sizes[i * 4..i * 4 + 4])
+    }
+    d
+}
+
+/// What goes before `size` bytes of our own codec. `hidden`: a start from
+/// nothing, not to be shown.
+pub fn coded_head(id: u32, refine: bool, hidden: bool, size: u64) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.with_capacity(24)
+    frame_head(mut d, 2, 8 + size)
+    d.push_byte(5)
+    d.push_byte((if refine { 1u8 } else { 0u8 }) | (if hidden { 4u8 } else { 0u8 }))
+    d.push_u16_le(0)
+    d.push_u32_le(id)
+    d
+}
+
+pub fn cursor_message(x: f64, y: f64, on: bool) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.with_capacity(16)
+    frame_head(mut d, 2, 12)
+    d.push_byte(3)
+    d.push_byte(if on { 1 } else { 0 })
+    d.push_u16_le(0)
+    d.push_u32_le(x.to_f32().to_bits())
+    d.push_u32_le(y.to_f32().to_bits())
+    d
+}
+
+/// `shape` is what ap_pointer_shape gave: four floats in points, and a PNG.
+pub fn cursor_shape_message(shape: [u8], ratio: f64) -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.with_capacity(shape.len() + 16)
+    frame_head(mut d, 2, shape.len() + 4)
+    d.push_u32_le(4)
+    for i in 0..4 {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(shape, i * 4)).to_f64() * ratio
+        d.push_u32_le(v.to_f32().to_bits())
+    }
+    d.push_bytes(shape[16..])
+    d
+}

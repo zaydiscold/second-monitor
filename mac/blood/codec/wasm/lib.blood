@@ -1,0 +1,18 @@
+namespace codec_wasm
+
+// For the page: one decoder, sized once. The page owns the memory it passes in.
+
+@export("codec_new")
+pub fn new(w: u32, h: u32) -> u64 {
+    match codec.new_decoder(w.to_u64(), h.to_u64()) { .Some(d) => std.hot.box_new(move d), .None => 0 }
+}
+
+@export("codec_drop")
+pub fn drop(key: u64) { std.hot.box_drop<codec.Decoder>(key) }
+
+@export("codec_decode")
+pub fn decode(key: u64, mut message: [u8], mut picture: [u32], mut rects: [u32]) -> i32 {
+    let d = std.hot.box_take<codec.Decoder>(key)
+    defer std.hot.box_put(key, move d)
+    codec.decode(mut d, mut message, mut picture, mut rects)
+}

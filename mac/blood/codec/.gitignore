@@ -1,0 +1,7 @@
+.blood/
+*.dylib
+bench/sequences/
+bench/run
+native/codec.dylib
+native/codec.h
+wasm/codec.wasm

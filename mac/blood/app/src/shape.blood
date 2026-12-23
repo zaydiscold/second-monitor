@@ -1,0 +1,44 @@
+/// What a screen should look like: `points` is the size of the desktop,
+/// `pixels` is what the other computer shows. A browser window can have any
+/// size, so pixels are trimmed by a few to make whole points. Text would blur
+/// if the picture were stretched to fit.
+namespace app
+
+@derive(Copy, Eq)
+pub struct Shape { w: u64, h: u64, pw: u64, ph: u64, scale: f64, hz: u64 }
+
+pub const NO_SHAPE: Shape = Shape { w: 0, h: 0, pw: 0, ph: 0, scale: 1.0, hz: 60 }
+
+priv fn even(x: f64) -> u64 { (x + 0.001).to_u64() / 2 * 2 }
+
+pub fn Shape.new(w: u64, h: u64, scale: f64, hz: u64) -> Shape {
+    let wide = std.num.clamp(w, 640, 5120).to_f64()
+    let high = std.num.clamp(h, 360, 3200).to_f64()
+    // a small window gets smaller text rather than a desktop too small to use
+    let most = (wide / 640.0).min(high / 360.0).min(3.0)
+    let s = scale.max(1.0).min(most)
+    if s <= 1.01 { s = 1.0 }
+    // even sizes only: video halves the colour resolution
+    let pw = even(wide / s)
+    let ph = even(high / s)
+    // measured by the page, so a little off; an odd value means a busy computer
+    let rate = if hz > 144 { 144u64 } else { 60u64 }
+    let known: [u64; 6] = [60, 75, 90, 100, 120, 144]
+    for i in 0..6u64 {
+        let r = known[5 - i]
+        let off = if r > hz { r - hz } else { hz - r }
+        if off <= std.num.max(2, r / 30) { rate = r }
+    }
+    Shape { w: even(pw.to_f64() * s), h: even(ph.to_f64() * s), pw, ph, scale: s, hz: rate }
+}
+pub fn Shape.retina(s: Shape) -> bool { s.scale > 1.0 }
+pub fn Shape.gap(s: Shape) -> f64 { 1000.0 / s.hz.to_f64() }
+
+@derive(Copy, Eq)
+pub enum Side { Left, Right, Above, Below }
+
+pub fn Side.name(s: Side) -> str { match s { .Left => "left", .Right => "right", .Above => "above", .Below => "below" } }
+pub fn Side.parse(s: str) -> Side {
+    if s == "right" { .Right } else if s == "above" { .Above } else if s == "below" { .Below } else { .Left }
+}
+pub fn Side.nth(n: u64) -> Side { match n { 1 => .Right, 2 => .Above, 3 => .Below, _ => .Left } }

@@ -1,0 +1,148 @@
+/// What one connection and the computer behind it can do, learned from its
+/// answers. Everything is in milliseconds; capacity in bits per millisecond.
+namespace app
+
+@derive(Copy)
+pub struct Beat { rtt: f64, offset: f64 }
+
+pub struct Link {
+    best: Vec<Beat>        // the quickest beat of each second
+    rates: Vec<f64>
+    works: Vec<f64>
+    trips: Vec<f64>        // of this second
+    lately: Vec<f64>       // the last two seconds of trips
+    there: Vec<f64>        // and of the way there alone
+    /// When the last beat they answered was sent. Whatever left before it has arrived.
+    answered: f64
+    last: f64
+}
+
+pub const OURS: f64 = 8.0  // reading and encoding
+
+pub fn Link.new() -> Link { Link { best: [], rates: [], works: [], trips: [], lately: [], there: [], answered: 0.0, last: 0.0 } }
+
+/// The value that a part `q` of all are below. `fb` when there are none.
+pub fn quantile(v: [f64], q: f64, fb: f64) -> f64 {
+    if v.len() == 0 { return fb }
+    let s = v.to_vec()
+    s.sort_by { (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    s[std.num.min((q * s.len().to_f64()).to_u64(), s.len() - 1)]
+}
+
+priv fn push_max(mut v: Vec<f64>, x: f64, most: u64) {
+    v.push(x)
+    if v.len() > most { let _ = v.remove(0) ?? 0.0 }
+}
+
+/// The round trip without queues in the way.
+pub fn Link.rtt(l: Link) -> f64 {
+    let r: f64 = 1e18
+    for b in l.best { r = r.min(b.rtt) }
+    if l.best.len() == 0 { 20.0 } else { r }
+}
+/// Add to a time of theirs to get ours. The quickest beat tells it best.
+pub fn Link.offset(l: Link) -> Option<f64> {
+    if l.best.len() == 0 { return .None }
+    let b = l.best[0]
+    for x in l.best { if x.rtt < b.rtt { b = x } }
+    .Some(b.offset)
+}
+/// How long they need for one picture, waiting in line not counted. The best
+/// of the last few: only a computer that is slow every time is slow.
+pub fn Link.work(l: Link) -> f64 {
+    let r: f64 = 1e18
+    for w in l.works { r = r.min(w) }
+    if l.works.len() == 0 { 5.0 } else { r }
+}
+/// Slow starts and waits for a turn on the air only ever make a connection
+/// look slower than it is, so the better samples count.
+pub fn Link.capacity(l: Link) -> Option<f64> {
+    if l.rates.len() < 3 { .None } else { .Some(quantile(l.rates, 0.75, 0.0)) }
+}
+/// A round trip as slow as one in ten is.
+pub fn Link.lag(l: Link) -> f64 { quantile(l.lately, 0.9, l.rtt()) }
+
+pub fn Link.beat(mut l: Link, sent: f64, theirs: f64, at: f64) {
+    let trip = at - sent
+    if trip < 0.0 { return }
+    l.trips.push(trip)
+    push_max(mut l.lately, trip, 40)
+    l.answered = l.answered.max(sent)
+    let b = Beat { rtt: trip, offset: sent + trip / 2.0 - theirs }
+    let n = l.best.len()
+    if n == 0 { l.best.push(b) } else if trip < l.best[n - 1].rtt { l.best[n - 1] = b }
+    if l.offset() is .Some(offset) { push_max(mut l.there, theirs + offset - sent, 40) }
+}
+
+pub fn Link.next_second(mut l: Link) {
+    l.trips.clear()
+    let n = l.best.len()
+    if n == 0 { return }
+    let b = l.best[n - 1]
+    l.best.push(b)
+    if l.best.len() > 30 { let _ = l.best.remove(0) ?? b }
+}
+
+/// A picture arrived at `got` and was shown at `at`, both by their clock.
+/// `alone`: nothing else was on its way, so its journey says how fast the
+/// connection is.
+pub fn Link.shown(mut l: Link, bytes: u64, sent: f64, got: f64, at: f64, alone: bool, video: bool) {
+    if video {
+        let w = (at - got.max(l.last)).max(0.0)
+        push_max(mut l.works, w, 4)
+        l.last = at
+    }
+    // small ones say more about the wait for a turn on the air than about speed
+    if !alone || bytes <= 60000 { return }
+    let .Some(offset) = l.offset() else { return }
+    let ms = (got + offset - sent - l.rtt() / 2.0).max(0.3)
+    push_max(mut l.rates, bytes.to_f64() * 8.0 / ms, 15)
+}
+
+/// Whether pictures get there without a wait, however long the answers take.
+/// Answers travel without our label for the fast lane, and stand in line
+/// behind whatever this Mac is downloading.
+pub fn Link.clear(l: Link) -> bool { l.there.len() >= 5 && quantile(l.there, 0.9, 0.0) < l.rtt() / 2.0 + 60.0 }
+
+priv fn Link.slow(l: Link, gap: f64) -> bool { l.work() > gap * 1.8 }
+
+/// How many pictures may be on their way at once: enough that none waits here
+/// for an answer on uneven Wi-Fi, few enough that none queue up in front of a
+/// slow computer. `load` limits them by size. Where only the answers are slow
+/// nothing queues up, so more may be out: up to two seconds of them.
+pub fn Link.room(l: Link, gap: f64) -> u64 {
+    if l.slow(gap) { return std.num.min(8, 1 + ((l.rtt() + OURS) / l.work()).ceil().to_u64()) }
+    let most = if l.clear() { (2000.0 / gap).max(8.0) } else { 8.0 }
+    std.num.min(most.to_u64(), 3 + ((l.lag() + OURS) / gap).min(most).to_u64())
+}
+
+/// How long to hold the next picture for a slow computer that has one to work
+/// on since `began` (our clock), so that it arrives as that one is done.
+pub fn Link.hold(l: Link, gap: f64, began: f64, at: f64) -> f64 {
+    if l.slow(gap) { (began + l.work() * 0.85 - l.rtt() / 2.0 - OURS - at).clamp(0.0, 100.0) } else { 0.0 }
+}
+
+/// A first video rate that keeps each picture on the wire for a quarter of
+/// the time between two.
+pub fn Link.first_rate(l: Link, top: u64) -> Option<u64> {
+    let .Some(c) = l.capacity() else { return .None }
+    .Some(std.num.min(top, std.num.max(8000000, (c * 250.0).to_u64())))
+}
+
+/// Bytes that take `ms` to send, within limits.
+pub fn Link.bytes(l: Link, ms: f64, least: u64, most: u64) -> u64 {
+    let .Some(c) = l.capacity() else { return least }
+    std.num.min(std.num.max((c * ms / 8.0).to_u64(), least), most)
+}
+/// Bytes that may be on their way at once: what fits in a round trip, and
+/// `ms` worth of waiting in line. Scrolling and typing send nothing large
+/// enough to learn the speed from; with slow answers a fixed few KB would then
+/// hold everything up, so 20 Mbit/s is assumed.
+pub fn Link.load(l: Link, ms: f64) -> u64 {
+    if !l.clear() { return l.bytes(l.rtt() + ms, 100000, 4000000) }
+    std.num.min(4000000, std.num.max(100000, ((l.capacity() ?? 20000.0) * (l.lag().min(2000.0) + ms) / 8.0).to_u64()))
+}
+
+/// The finest detail video pictures get, as the encoder counts: lower is
+/// finer. None where size does not matter.
+pub fn Link.detail(l: Link) -> Option<u64> { if (l.capacity() ?? 0.0) < 250000.0 { .Some(27) } else { .None } }

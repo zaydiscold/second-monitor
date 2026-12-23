@@ -1,3 +1,13 @@
-build/
-.build/
 .build-test/
+.build/
+blood/**/*.dylib
+blood/**/.blood/
+blood/bench/*.dylib
+blood/bench/corpus/
+blood/bench/judge
+blood/bench/results/
+blood/codec/native/codec.h
+blood/codec/wasm/codec.wasm
+blood/lib/
+blood/tiles/.blood/
+build/

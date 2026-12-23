@@ -189,6 +189,9 @@ final class WebServer {
         }
         params.allowLocalEndpointReuse = true
         params.serviceClass = .interactiveVideo
+        // IPv4 only: macOS refuses the label of the fast lane on a socket that
+        // takes both kinds. The address people type is an IPv4 one.
+        (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
         let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port) ?? .any)
         l.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -216,6 +219,7 @@ final class WebServer {
         let address = "\(host)".components(separatedBy: "%")[0]
         c.stateUpdateHandler = { [weak self] state in
             switch state {
+            case .ready: Self.fastLane(c.endpoint)
             case .failed: c.cancel()
             case .cancelled: if counted { counted = false; self?.open -= 1 }
             default: break
@@ -233,6 +237,22 @@ final class WebServer {
                 return self.redirect(c, request)
             }
             self.route(c, request, rest, address: address, secure: secure)
+        }
+    }
+
+    /// A router sends what is labelled as live video (AF41) ahead of downloads.
+    /// The service class alone puts no label in the packets, and
+    /// Network.framework has no setting for it, so find the socket by who is at
+    /// its other end.
+    private static func fastLane(_ who: NWEndpoint) {
+        guard case let .hostPort(.ipv4(host), port) = who else { return }
+        for fd in 3..<min(getdtablesize(), 4096) {
+            var a = sockaddr_in(), n = socklen_t(MemoryLayout<sockaddr_in>.size), label: Int32 = 34 << 2
+            let found = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &n) } } == 0
+            guard found, a.sin_family == sa_family_t(AF_INET), UInt16(bigEndian: a.sin_port) == port.rawValue,
+                  withUnsafeBytes(of: a.sin_addr.s_addr, { Data($0) }) == host.rawValue else { continue }
+            setsockopt(fd, IPPROTO_IP, IP_TOS, &label, socklen_t(MemoryLayout<Int32>.size))
+            return
         }
     }
 

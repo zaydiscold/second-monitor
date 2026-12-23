@@ -1,0 +1,90 @@
+/// The screen as a grid of squares. Both sides track changes by square.
+namespace app
+
+pub const TILE: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(Copy, Eq)
+pub struct Grid { width: u64, height: u64, cols: u64, rows: u64 }
+
+pub fn Grid.new(width: u64, height: u64) -> Grid {
+    Grid { width, height, cols: (width + TILE - 1) / TILE, rows: (height + TILE - 1) / TILE }
+}
+pub fn Grid.count(g: Grid) -> u64 { g.cols * g.rows }
+
+/// The squares from..=to that a stretch of pixels touches, with a pixel to
+/// spare for the blur of scaling. None when it lies outside.
+priv fn span(from: i64, to: i64, count: u64) -> Option<(u64, u64)> {
+    let a = std.num.max(from - 1, 0)
+    let b = to + 1
+    if b < 0 || count == 0 { return .None }
+    let first = a.to_u64() / TILE
+    let final = std.num.min(b.to_u64() / TILE, count - 1)
+    if first > final { .None } else { .Some((first, final)) }
+}
+
+/// Marks the squares touched by a rectangle, corner to corner in pixels.
+/// Calls `f` for each.
+pub fn Grid.touched(g: Grid, x0: i64, y0: i64, x1: i64, y1: i64, mut hit: Vec<u64>) {
+    let .Some(across) = span(x0, x1, g.cols) else { return }
+    let .Some(down) = span(y0, y1, g.rows) else { return }
+    for y in down.0..=down.1 {
+        for x in across.0..=across.1 { hit.push(y * g.cols + x) }
+    }
+}
+
+/// Cover the marked squares with rectangles, joined sideways up to `wide`
+/// squares, and downwards when they line up and `tall` allows it.
+pub fn Grid.rects(g: Grid, marked: [bool], wide: u64, tall: u64) -> Vec<Rect> {
+    let done: Vec<Rect> = []
+    let above: Vec<u64> = []    // by column: 1 + the rectangle that starts there and ends in the row before
+    let here: Vec<u64> = []
+    for _ in 0..g.cols { above.push(0) ; here.push(0) }
+    for row in 0..g.rows {
+        let c = 0u64
+        while c < g.cols {
+            here[c] = 0
+            if !marked[row * g.cols + c] { c += 1 ; continue }
+            let from = c
+            while c < g.cols && marked[row * g.cols + c] && c - from < wide {
+                here[c] = 0
+                c += 1
+            }
+            let x = from * TILE
+            let w = std.num.min(c * TILE, g.width) - x
+            let y = row * TILE
+            let h = std.num.min(TILE, g.height - y)
+            let up = above[from]
+            let joins = up > 0 && done[up - 1].w == w && (y + h - done[up - 1].y + TILE - 1) / TILE <= tall
+            if joins {
+                done[up - 1].h += h
+                here[from] = up
+            } else {
+                done.push(Rect { x, y, w, h })
+                here[from] = done.len()
+            }
+        }
+        for i in 0..g.cols { above[i] = here[i] }
+    }
+    done
+}
+
+/// Runs over the squares of a rectangle made by `rects`.
+pub fn Grid.clear(g: Grid, r: Rect, mut marks: [bool]) {
+    for y in r.y / TILE..=(r.y + r.h - 1) / TILE {
+        for x in r.x / TILE..=(r.x + r.w - 1) / TILE { marks[y * g.cols + x] = false }
+    }
+}
+
+pub fn any(marks: [bool]) -> bool {
+    for m in marks { if m { return true } }
+    false
+}
+pub fn count_of(marks: [bool]) -> u64 {
+    let n = 0u64
+    for m in marks { if m { n += 1 } }
+    n
+}
+pub fn fill(mut marks: [bool], value: bool) { for i in 0..marks.len() { marks[i] = value } }

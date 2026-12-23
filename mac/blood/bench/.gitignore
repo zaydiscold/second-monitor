@@ -1,0 +1,11 @@
+*.dylib
+*.dSYM/
+judge
+threads
+verify
+tiles.h
+stdbench.h
+stdlib/convert.blood
+.blood/
+fuzz
+stack

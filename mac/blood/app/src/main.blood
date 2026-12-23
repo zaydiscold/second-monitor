@@ -1,0 +1,49 @@
+namespace app
+
+pub fn main() {
+    provide { std.sys.Host, Apple } {
+        let a = std.os.args()
+        if a.len() > 0 && a.len() < 7 { std.sys.Stdio.eprintln("PORT FOLDER WIDTH HEIGHT HZ SCENE SECONDS [plain] [trace] [pair] [many]") ; return }
+        Apple.use_packer(Apple.packer())
+        Apple.use_coder(Apple.coder())
+        Apple.run(Apple.engine(), if a.len() == 0 { 1 } else { 0 })   // Apple wants the first thread for its menu
+    }
+}
+
+/// The second thread, where everything happens.
+@c_fn("sm_engine")
+pub fn sm_engine() { provide { std.sys.Host, Apple, Mac } { run() } }
+
+priv fn run() needs { Apple, Mac, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let a = std.os.args()
+    let testing = a.len() >= 7
+    let folder = if testing { a[1].clone() } else { "${std.os.env("HOME") ?? "/tmp"}/Library/Application Support/Second Monitor" }
+    let e = Engine.new(folder, if testing { a[5] } else { "" }, testing && !a.contains("pair"))
+    let bench = Bench.new(a, now())
+    if testing {
+        e.settings.port = std.num.parse_u64(a[0]) ?? 7443
+        if a.contains("plain") { e.settings.plain = true ; e.settings.save() }
+        e.tracing = a.contains("trace")
+    }
+    e.listen()
+    if testing { let _ = try std.sys.Stdio.write_out("listening\n") }
+
+    let data = std.bytes.Bytes.zeroed(1 << 18)
+    let next = 0.0
+    while !e.over {
+        let got = wait(next, mut data)
+        // all that has happened first, then one decision with the latest of it
+        let n = 0u64
+        while got.0.kind != .None && n < 100 {
+            if got.0.kind == .Line {
+                bench.line(mut e, std.text.from_utf8_slice(data.view_of()[0..got.1]) ?? "", now())
+            } else { e.handle(got.0, data.view_of()[0..got.1], now()) }
+            got = wait(0.0, mut data)
+            n += 1
+        }
+        let at = now()
+        next = e.step(at)
+        if testing { next = next.min(bench.step(mut e, at)) }
+    }
+    Apple.exit(0)
+}

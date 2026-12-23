@@ -1,0 +1,5 @@
+Package {
+    name: "tiles"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["sm_pack"] }
+}

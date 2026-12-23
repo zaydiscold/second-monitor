@@ -1,0 +1,246 @@
+namespace tiles
+
+// The first pixel is known equal. Eight zero bytes follow the last opaque pixel.
+@inline(always)
+@overflow(wrap)
+priv fn extend(raw: [u8], pos: u64, ref: u64, n: u64) -> u64 {
+    let diff = std.bytes.load_u64_le(raw, pos + 4) ^ std.bytes.load_u64_le(raw, ref + 4)
+    if diff != 0 { return 4 + ((diff.trailing_zeros() >> 5) << 2) }
+    if pos + 12 >= n { return n - pos }
+    12 + (std.bytes.common_prefix_len(raw[pos + 12..n], raw[ref + 12..n]) & 0xfffffffc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash(v: u64, shift: u64) -> u64 { (v * 0x9e3779b97f4a7c15) >> shift }
+
+@derive(Copy)
+priv struct Tokens {
+    // Next free byte, end of the last copy, its distance, extra bits so far.
+    at: u64
+    start: u64 = 0
+    last: u64 = 4
+    extra: u64 = 0
+}
+
+// Record one copy of 3..258 bytes at p, after the literals since the last one.
+@inline(always)
+@overflow(wrap)
+priv fn copy(mut tk: Tokens, mut buf: [u8], mut freq: [u32; 320], p: u64, len: u64, dist: u64) {
+    let d = dist - 1
+    let da = 62 - d.leading_zeros()
+    let dc = (da << 1) + (d >> da)
+    let de = d & ((1u64 << da) - 1)
+    let x = len - 3
+    let la = if x < 8 || len == 258 { 0u64 } else { 61 - x.leading_zeros() }
+    let lc = if len == 258 { 28u64 } else { (la << 2) + (x >> la) }
+    let le = x & ((1u64 << la) - 1)
+    freq[257 + lc] += 1
+    freq[288 + dc] += 1
+    tk.extra += la + da
+    // Literal count, length, two symbol indices and their extra bits.
+    let token = (p - tk.start) | (len << 20) | (lc << 29) | (dc << 34) | (le << 39) | (de << 44)
+    std.bytes.store_u64_le_slice(mut buf, tk.at, token)
+    tk.at += 8
+    tk.start = p + len
+    tk.last = dist
+}
+
+// A photo rarely repeats whole pixels, but parts of them. No pixel matches at p.
+// Let the last copy run into it, then try bytes that repeat the pixel on the left.
+// Returns the next pixel to look at. Needs p >= 4.
+@inline(never)
+@overflow(wrap)
+priv fn partial(mut tk: Tokens, mut buf: [u8], mut freq: [u32; 320], mut pairs: [u16], mut one: [u16], ps: u64, os: u64, p: u64, n: u64) -> u64 {
+    let from = p
+    if p == tk.start {
+        let diff = std.bytes.load_u32_le(buf, p) ^ std.bytes.load_u32_le(buf, p - tk.last)
+        let r = ((diff | 0xff000000).trailing_zeros() >> 3).to_u64()
+        let old = std.bytes.load_u64_le(buf, tk.at - 8)
+        let len = (old >> 20) & 511
+        if r > 0 && len + r < 258 {
+            // Take the last copy back and record it longer.
+            let lc = (old >> 29) & 31
+            let dc = (old >> 34) & 31
+            freq[257 + lc] -= 1
+            freq[288 + dc] -= 1
+            tk.extra -= (if lc < 8 { 0u64 } else { (lc >> 2) - 1 }) + (if dc < 4 { 0u64 } else { (dc >> 1) - 1 })
+            tk.at -= 8
+            tk.start = p - len - (old & 0xfffff)
+            copy(mut tk, mut buf, mut freq, p - len, len + r, tk.last)
+            from = p + r
+        }
+    }
+    let next = p + 4
+    if p + 8 <= n {
+        let diff = std.bytes.load_u64_le(buf, p) ^ std.bytes.load_u64_le(buf, p - 4)
+        // Equal bytes at the end of this pixel and from the start of the next.
+        let same = (diff << 32).leading_zeros() >> 3
+        let s = if same > 4 { p } else { next - same }
+        if s < from { s = from }
+        let e = next + (((diff >> 32) | (1u64 << 32)).trailing_zeros() >> 3)
+        if e >= s + 3 {
+            if e == p + 8 {
+                let stop = if n - e > 240 { e + 240 } else { n }
+                e += std.bytes.common_prefix_len(buf[e..stop], buf[e - 4..stop])
+            }
+            for i in from..s { freq[buf[i].to_u64()] += 1 }
+            copy(mut tk, mut buf, mut freq, s, e - s, 4)
+            while next < e {
+                let v = std.bytes.load_u64_le(buf, next)
+                pairs[hash(v, ps)] = (next >> 2).to_u16()
+                one[hash(v & 0xffffffff, os)] = (next >> 2).to_u16()
+                next += 4
+            }
+            from = e
+        }
+    }
+    // The rest of a split pixel is literal.
+    for i in from..next { freq[buf[i].to_u64()] += 1 }
+    next
+}
+
+// Small tiles get small tables. Clearing 64 KiB costs more than it finds there.
+priv fn parse(mut buf: [u8], n: u64, row: u64, mut dst: [u8]) -> u64 {
+    if n <= 16384 { parse_small(mut buf, n, row, mut dst) } else { parse_wide(mut buf, n, row, mut dst) }
+}
+
+@inline(never)
+priv fn parse_small(mut buf: [u8], n: u64, row: u64, mut dst: [u8]) -> u64 {
+    let pairs = [0u16; 4096]
+    let links = [0u16; 4096]
+    let one = [0u16; 4096]
+    scan(mut buf, n, row, mut dst, mut pairs, mut links, mut one, 52, 52, 4095)
+}
+
+@inline(never)
+priv fn parse_wide(mut buf: [u8], n: u64, row: u64, mut dst: [u8]) -> u64 {
+    let pairs = [0u16; 8192]
+    let links = [0u16; 8192]
+    let one = [0u16; 16384]
+    scan(mut buf, n, row, mut dst, mut pairs, mut links, mut one, 51, 50, 8191)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan(mut buf: [u8], n: u64, row: u64, mut dst: [u8], mut pairs: [u16], mut links: [u16], mut one: [u16], ps: u64, os: u64, mask: u64) -> u64 {
+    // Sample off the row boundary. Busy tiles only try the two newest candidates.
+    let dense = false
+    if n >= 1024 {
+        let step = ((n >> 6) & 0xfffffffc) - 4
+        let same = 0u64
+        for i in 0..64u64 {
+            let v = std.bytes.load_u64_le(buf, i * step)
+            if (v >> 32) == (v & 0xffffffff) { same += 1 }
+        }
+        dense = same < 26
+    }
+    // Positions are pixel indices. Zero also works as a candidate at the origin.
+    let freq = [0u32; 320]
+    let tk = Tokens { at: n + 8 }
+    let p = 0u64
+    std.bytes.store_u64_le_slice(mut buf, n, 0)
+    while p < n {
+        let pair = std.bytes.load_u64_le(buf, p)
+        let pixel = pair & 0xffffffff
+        let k = hash(pair, ps)
+        let key = hash(pixel, os)
+        let ref = pairs[k].to_u64() * 4
+        let prev = one[key].to_u64() * 4
+        let dist = 0u64
+        let size = 0u64
+        one[key] = (p >> 2).to_u16()
+        if dense {
+            pairs[k] = (p >> 2).to_u16()
+            if p > ref && p - ref <= 32768 && std.bytes.load_u64_le(buf, ref) == pair {
+                dist = p - ref
+                size = extend(buf, p, ref, n)
+            } else if p > prev && p - prev <= 32768 && std.bytes.load_u32_le(buf, prev).to_u64() == pixel {
+                dist = p - prev
+                size = extend(buf, p, prev, n)
+            }
+        } else {
+            links[(p >> 2) & mask] = pairs[k]
+            pairs[k] = (p >> 2).to_u16()
+            if p >= 4 && std.bytes.load_u32_le(buf, p - 4).to_u64() == pixel {
+                dist = 4
+                size = extend(buf, p, p - 4, n)
+            }
+            if p >= row && std.bytes.load_u32_le(buf, p - row).to_u64() == pixel {
+                let above = extend(buf, p, p - row, n)
+                if above > size {
+                    dist = row
+                    size = above
+                }
+            }
+            let depth = 0u64
+            while p > ref && p - ref <= 32768 && depth < 12 {
+                if std.bytes.load_u64_le(buf, ref) != pair || size >= 128 { break }
+                // A better match has to agree just past the best one so far.
+                let match_len = if p - ref == 4 || p - ref == row ||
+                    std.bytes.load_u32_le(buf, p + size) != std.bytes.load_u32_le(buf, ref + size) {
+                    0u64
+                } else {
+                    extend(buf, p, ref, n)
+                }
+                if match_len > size {
+                    dist = p - ref
+                    size = match_len
+                }
+                if size >= 128 { break }
+                let next = links[(ref >> 2) & mask].to_u64() * 4
+                if next >= ref { break }
+                ref = next
+                depth += 1
+            }
+            if (size == 0 || (size == 4 && p - prev < dist)) && p > prev &&
+                p - prev <= 32768 && std.bytes.load_u32_le(buf, prev).to_u64() == pixel {
+                dist = p - prev
+                size = 4
+            }
+        }
+        if size == 0 {
+            if dense && p > 0 {
+                p = partial(mut tk, mut buf, mut freq, mut pairs, mut one, ps, os, p, n)
+                continue
+            }
+            freq[pixel & 255] += 1
+            freq[(pixel >> 8) & 255] += 1
+            freq[(pixel >> 16) & 255] += 1
+            freq[255] += 1
+            p += 4
+            continue
+        }
+        if size >= 8 {
+            let last = p + size - 4
+            let j = if size > 96 { last } else { p + 4 }
+            while j <= last {
+                let v = std.bytes.load_u64_le(buf, j)
+                let k2 = hash(v, ps)
+                links[(j >> 2) & mask] = pairs[k2]
+                pairs[k2] = (j >> 2).to_u16()
+                one[hash(v & 0xffffffff, os)] = (j >> 2).to_u16()
+                j += 4
+            }
+        }
+        // Reclaim identical bytes from the preceding literals, often the alpha.
+        while p > tk.start && p > dist && buf[p - 1] == buf[p - dist - 1] {
+            p -= 1
+            size += 1
+            freq[buf[p].to_u64()] -= 1
+        }
+        while size > 0 {
+            let len = if size <= 258 { size } else { if size < 261 { size - 3 } else { 258u64 } }
+            // Flat stretches inside a vertical copy can use a cheaper distance.
+            let actual = dist
+            if dist > 4 && len >= 32 && p >= 4 && std.bytes.load_u32_le(buf, p) == std.bytes.load_u32_le(buf, p - 4) {
+                if std.bytes.common_prefix_len(buf[p..p + len], buf[p - 4..p + len]) == len { actual = 4 }
+            }
+            copy(mut tk, mut buf, mut freq, p, len, actual)
+            size -= len
+            p += len
+        }
+    }
+    freq[256] = 1
+    emit(buf, n, tk.at, freq, tk.extra, mut dst)
+}

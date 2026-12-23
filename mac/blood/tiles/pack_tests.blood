@@ -1,0 +1,109 @@
+namespace tiles
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn checked(src: [u8], stride: u64, w: u64, h: u64, mut scratch: [u8], mut out: [u8]) -> u64 {
+    pack(src, stride, w, h, mut scratch, mut out)
+}
+
+@overflow(wrap)
+priv fn round_trip(w: u64, h: u64, pad: u64, seed: u64) needs { std.test.Asserts } fails { std.compress.deflate.Error } {
+    let n = w * h * 4
+    let stride = 4 * w + pad
+    let src = Vec.filled(n + (h - 1) * pad, 0xadu8)
+    let work = Vec.filled(1048577, 0xa5u8)
+    let a = Vec.filled(n + 256, 0xdau8)
+    let b = Vec.filled(n + 256, 0xbdu8)
+    let state = seed
+    for i in 0..w * h {
+        let j = (i / w) * stride + (i % w) * 4
+        if seed > 0 { state = state * 6364136223846793005 + 1442695040888963407 }
+        src[j] = (state >> 24).to_u8()
+        src[j + 1] = (state >> 32).to_u8()
+        src[j + 2] = (state >> 40).to_u8()
+        src[j + 3] = i.to_u8()
+    }
+    let k = checked(src, stride, w, h, mut work.slice_mut(1, 1048577), mut a.view_of_mut())
+    assert k > 0 && k <= n + 256
+    let back = std.compress.deflate.inflate_raw(a.view_of()[..k], n)?
+    assert back.len() == n
+    for i in 0..w * h {
+        let j = (i / w) * stride + (i % w) * 4
+        assert back[i * 4] == src[j + 2] && back[i * 4 + 1] == src[j + 1]
+        assert back[i * 4 + 2] == src[j] && back[i * 4 + 3] == 255
+        src[j + 3] = 0
+    }
+    std.slice.fill(mut work.view_of_mut(), 0x5au8)
+    let k2 = checked(src, stride, w, h, mut work.view_of_mut(), mut b.slice_mut(0, k))
+    assert k2 == k
+    assert std.slice.eq(a.view_of()[..k], b.view_of()[..k])
+    assert b[k] == 0xbd
+    let guard = b[k - 1]
+    assert checked(src, stride, w, h, mut work.view_of_mut(), mut b.slice_mut(0, k - 1)) == 0
+    assert b[k - 1] == guard
+}
+
+test "one pixel, fixed block and exact capacity" { round_trip(1, 1, 0, 1)? }
+test "flat, varying alpha and padding" { round_trip(64, 64, 5, 0)? }
+test "wide, noise and unaligned rows" { round_trip(512, 64, 13, 123)? }
+test "wide, flat and deterministic" { round_trip(512, 64, 0, 0)? }
+test "stored blocks across 65535" { round_trip(2048, 120, 1, 21)? }
+test "short tails" (seed: u64) { round_trip(63 + seed % 8, 3, 7, 0)? }
+
+test "reject invalid dimensions, buffers and overflowing strides" {
+    let src = [0u8; 16]
+    let tmp = [0u8; 128]
+    let out = [0u8; 64]
+    assert pack(src, 8, 0, 2, mut tmp, mut out) == 0
+    assert pack(src, 8, 2, 0, mut tmp, mut out) == 0
+    assert pack(src, 7, 2, 2, mut tmp, mut out) == 0
+    assert pack(src[..15], 8, 2, 2, mut tmp, mut out) == 0
+    assert pack(src, 8, 2, 2, mut tmp[..15], mut out) == 0
+    assert pack(src, 8, 2, 2, mut tmp, mut out[..0]) == 0
+    assert pack(src, std.u64.MAX, 1, 3, mut tmp, mut out) == 0
+    assert pack(src, 8, std.u64.MAX, 1, mut tmp, mut out) == 0
+    assert pack(src, 8, 1, std.u64.MAX, mut tmp, mut out) == 0
+}
+
+test "limit deep Fibonacci trees without losing Kraft equality" {
+    let f = [1u32; 19]
+    for i in 2..19u64 { f[i] = f[i - 2] + f[i - 1] }
+    let lens = [0u8; 19]
+    assert tree(f, mut lens, 7) == 19
+    let sum = 0u64
+    for width in lens {
+        assert width > 0 && width <= 7
+        sum += 128u64 >> width.to_u64()
+    }
+    assert sum == 128
+}
+
+// R changes at every pixel. G and B hold for eight, so only parts of pixels repeat.
+@overflow(wrap)
+priv fn half_repeating(seed: u64) -> Vec<u8> {
+    let src = Vec.filled(16384, 0u8)
+    let state = seed + 1
+    let slow = 0u64
+    for i in 0..4096u64 {
+        state = state * 6364136223846793005 + 1442695040888963407
+        if i & 7 == 0 { slow = state >> 40 }
+        src[i * 4] = slow.to_u8()
+        src[i * 4 + 1] = (slow >> 8).to_u8()
+        src[i * 4 + 2] = (state >> 56).to_u8()
+    }
+    src
+}
+
+test "copy the parts of pixels that repeat" (seed: u64) {
+    let src = half_repeating(seed)
+    let work = Vec.filled(49160, 0xa5u8)
+    let out = Vec.filled(16389, 0u8)
+    let k = checked(src, 256, 64, 64, mut work.view_of_mut(), mut out.view_of_mut())
+    // Whole pixels alone need about 13,600 bytes here.
+    assert k > 0 && k < 8500
+    let back = std.compress.deflate.inflate_raw(out.view_of()[..k], 16384)?
+    assert back.len() == 16384
+    for i in 0..4096u64 {
+        assert back[i * 4] == src[i * 4 + 2] && back[i * 4 + 1] == src[i * 4 + 1]
+        assert back[i * 4 + 2] == src[i * 4] && back[i * 4 + 3] == 255
+    }
+}

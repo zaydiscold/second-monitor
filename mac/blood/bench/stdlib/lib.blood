@@ -1,0 +1,33 @@
+namespace stdbench
+
+priv struct Workspace {
+    sc: std.compress.deflate.CompressScratch
+    buf: Vec<u8>
+}
+
+@export("bench_new")
+pub fn bench_new() -> u64 {
+    let state = Workspace { sc: std.compress.deflate.CompressScratch.new(), buf: Vec.with_capacity<u8>(262144) }
+    std.hot.box_new(move state)
+}
+
+@export("bench_drop")
+pub fn bench_drop(key: u64) {
+    std.hot.box_drop<Workspace>(key)
+}
+
+@export("bench_pack")
+pub fn bench_pack(src: [u8], stride: u64, w: u64, h: u64, mut scratch: [u8], mut out: [u8], key: u64, level: u8) -> u64 {
+    if w == 0 || h == 0 || w > 2048 || h > 120 { return 0 }
+    let row = w * 4
+    let n = row * h
+    if stride < row || src.len() < row || scratch.len() < n || out.len() == 0 { return 0 }
+    if h > 1 && stride > (src.len() - row) / (h - 1) { return 0 }
+    convert(src, stride, row, h, mut scratch)
+    let state = std.hot.box_take<Workspace>(key)
+    defer std.hot.box_put(key, move state)
+    state.buf.clear()
+    let size = std.compress.deflate.deflate_level_with_scratch_into(scratch[..n], level, mut state.sc, mut state.buf)
+    if size > out.len() { return 0 }
+    std.slice.copy_bytes(mut out, state.buf)
+}

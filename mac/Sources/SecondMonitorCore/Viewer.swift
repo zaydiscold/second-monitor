@@ -17,8 +17,13 @@ struct Hello: Equatable {
 /// a slow one never holds up the others.
 public final class Viewer {
     static let still = 120.0                   // ms without change before video is replaced by exact pixels
-    static let refineBytes = 220_000...900_000 // about how much of that to send at once
-    static let liveBytes = 90_000...360_000    // small changes up to this skip video altogether
+    static let refineBytes = 60_000...900_000  // about how much of that to send at once
+    static let liveBytes = 30_000...360_000    // small changes up to this skip video altogether
+    /// How long the video hardware may take, in ms, before what changed goes
+    /// out in rough pieces instead. It is shared with every other program and
+    /// now and then sits on a picture for seconds.
+    static let patience = 80
+    static let firstDetail = 34                // of a first picture on a slow or unknown connection: about half the size
     /// Wi-Fi radios doze after a short silence, and the next change then waits
     /// for them to wake. A few bytes this often keep them up. (ms)
     static let beatEvery = Int(ProcessInfo.processInfo.environment["SM_BEAT_MS"] ?? "").map { min(max($0, 10), 1000) } ?? 50
@@ -52,14 +57,18 @@ public final class Viewer {
     private var dirtySince = 0.0
     private var encoder: VideoEncoder?
     private var encoding = false
+    private var turn = 0             // grows with every picture given to an encoder
+    private var late = false         // the video hardware sits on that picture; pieces go out meanwhile
+    private var lateSince = 0.0
     private var needKey = true
+    private var fresh = true         // nothing real has been sent yet
     private var bigTiles = 0         // frames for which exact pixels are not worth trying
     private var refineTimer: DispatchSourceTimer?
     private var startedAt = 0.0
     private var nudges = 0
 
     // the connection
-    private struct Sent { let id: UInt32; let at: Double; let drawn: Double; let bytes: Int; let refine, alone: Bool }
+    private struct Sent { let id: UInt32; let at: Double; let drawn, newest: Double; let bytes: Int; let refine, alone: Bool }
     private var flight: [Sent] = []
     private var nextID: UInt32 = 1
     private var heard = 0.0
@@ -69,15 +78,22 @@ public final class Viewer {
     private var lastShown = 0.0      // when they finished a picture, by our clock
     private var holding = false
     private var congested = 0
+    private var troubledSince = 0.0  // when the first of those was sent
+    private var rougher = 0          // steps of detail given up for a connection in trouble
+    private var detail = 0
     private var rateChanged = 0.0
     private var beater: DispatchSourceTimer?
     private var ticker: DispatchSourceTimer?
 
     // statistics
+    /// For the benchmark: one message's way. `newest` is the latest picture in
+    /// it; `got` and `shown` are by the browser's clock.
+    public struct Trip { public let newest, sent, got, shown: Double; public let bytes: Int; public let refine, video: Bool }
+    public var onTrip: ((Trip) -> Void)?
     private var delays: [Double] = []
     private var bytes = 0, frames = 0, videoFrames = 0
     public private(set) var history: [Double] = []   // delays, for the benchmark
-    public private(set) var totals = (bytes: 0, video: 0, exact: 0, refine: 0, skipped: 0)
+    public private(set) var totals = (bytes: 0, video: 0, exact: 0, refine: 0, skipped: 0, bridged: 0)
 
     init(key: String, serial: UInt32, side: Side, scales: [String: Double], source: FrameSource,
          wall: Wall, screenQueue: DispatchQueue, virtual: Bool) {
@@ -103,6 +119,7 @@ public final class Viewer {
             link = Link()
             bitrate = 20_000_000
             rated = false
+            rougher = 0
             status.name = h.name
             status.connected = true
             startPicture()
@@ -214,16 +231,18 @@ public final class Viewer {
         lossy = dirty
         changed = Array(repeating: 0, count: grid.count)
         needKey = true
+        fresh = true
         flight = []
         startedAt = Clock.now
         if hello?.video == true {  // without an encoder it is JPEG, as for old browsers
-            encoder = try? VideoEncoder(width: s.pixelsWide, height: s.pixelsHigh, fps: s.hz, bitrate: bitrate, queue: queue)
+            encoder = makeEncoder(s)
         }
         peer?.post(json: ["t": "screen", "w": s.pixelsWide, "h": s.pixelsHigh, "tile": Grid.size,
                             "scale": s.scale, "pw": s.pointsWide, "ph": s.pointsHigh, "hz": s.hz])
         status.size = "\(s.pointsWide) × \(s.pointsHigh)"
         status.problem = nil
         let mine = epoch
+        wakeDecoder(s)
         source.start(screen: screen, shape: s, queue: queue, onFrame: { [weak self] f in
             guard let self, mine == self.epoch else { return }
             self.took(f)
@@ -242,6 +261,69 @@ public final class Viewer {
         }
     }
 
+    /// Decoders take a while over their first picture. An empty one, a few KB
+    /// that the page does not show, has them ready when the real one arrives.
+    private func wakeDecoder(_ s: ScreenShape) {
+        var empty: CVPixelBuffer?
+        CVPixelBufferCreate(nil, s.pixelsWide, s.pixelsHigh, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &empty)
+        guard let empty else { return }
+        encode(empty, key: true, quantiser: 40) { [weak self] out in
+            guard let self else { return }
+            if let out {
+                self.needKey = false
+                if let codec = out.codec { self.peer?.post(json: ["t": "codec", "codec": codec]) }
+                self.peer?.post(Wire.video(id: self.takeID(), key: true, rects: [], data: out.data))
+            }
+            self.pump()
+        }
+    }
+
+    private func makeEncoder(_ s: ScreenShape) -> VideoEncoder? {
+        let e = try? VideoEncoder(width: s.pixelsWide, height: s.pixelsHigh, fps: s.hz, bitrate: bitrate, queue: queue)
+        detail = 0
+        if let e { setDetail(of: e) }
+        return e
+    }
+
+    /// One picture at a time. When the hardware does not answer, `undo` runs
+    /// and rough pieces go out until it does. The late picture then still goes
+    /// to the page, as later ones build on it, but is not shown.
+    private func encode(_ buffer: CVPixelBuffer, key: Bool, quantiser: Int? = nil,
+                        undo: @escaping () -> Void = {}, done: @escaping (VideoEncoder.Output?) -> Void) {
+        guard let encoder, !encoding else { return }
+        turn += 1
+        encoding = true
+        let mine = epoch, now = turn
+        encoder.encode(buffer, key: key, quantiser: quantiser) { [weak self] out in
+            guard let self, mine == self.epoch, now == self.turn else { return }
+            self.encoding = false
+            guard self.late else { return done(out) }
+            self.late = false
+            Self.log.notice("screen \(self.serial): the video hardware took \(Int(Clock.now - self.lateSince) + Self.patience) ms over a picture")
+            if key { self.needKey = out == nil }
+            if let out {
+                if let codec = out.codec { self.peer?.post(json: ["t": "codec", "codec": codec]) }
+                self.peer?.post(Wire.video(id: self.takeID(), key: out.key, rects: [], data: out.data))
+            }
+            self.pump()
+        }
+        queue.asyncAfter(deadline: .now() + .milliseconds(Self.patience)) { [weak self] in
+            guard let self, mine == self.epoch, now == self.turn, self.encoding else { return }
+            self.late = true
+            self.lateSince = Clock.now
+            undo()
+            self.pump()
+        }
+    }
+
+    private func setDetail(of e: VideoEncoder?) {
+        let new = link.detail.map { min(39, $0 + 3 * rougher) } ?? (rougher > 0 ? 24 + 3 * rougher : 1)
+        guard new != detail else { return }
+        detail = new
+        e?.setDetail(new)
+    }
+
     private func endPicture() {
         epoch += 1
         source.stop()
@@ -249,6 +331,7 @@ public final class Viewer {
         encoder?.stop()
         encoder = nil
         encoding = false
+        late = false
         latest = nil
         refineTimer?.cancel()
         refineTimer = nil
@@ -288,13 +371,19 @@ public final class Viewer {
 
     private var rtt: Double { link.rtt }
 
-    private var room: Int { link.room(gap: 1000 / Double(shape?.hz ?? 60)) }
+    /// Whether another picture would only wait behind those on their way.
+    private var full: Bool {
+        let now = Clock.now, there = flight.filter { $0.refine && link.arrived(sent: $0.at, now: now) }
+        return flight.count - there.count >= link.room(gap: 1000 / Double(shape?.hz ?? 60))
+            || onTheirWay - there.reduce(0) { $0 + $1.bytes } > link.load(queue: 25)
+    }
+    private var onTheirWay: Int { flight.reduce(0) { $0 + $1.bytes } }
 
     private func pump() {
-        guard let latest, peer != nil, !encoding else { return }
+        guard let latest, peer != nil, !encoding || late else { return }
         let count = dirty.lazy.filter { $0 }.count
         guard count > 0 else { return refineSoon() }
-        guard flight.count < room else { return }
+        guard !full else { return }
         if flight.count == 1, !needKey {
             let wait = link.hold(gap: 1000 / Double(shape?.hz ?? 60), began: lastShown, now: Clock.now)
             if wait > 1 {
@@ -309,10 +398,10 @@ public final class Viewer {
         }
 
         // typing, a blinking caret, a hover: exact pixels right away
-        if !needKey, bigTiles == 0, count <= max(24, grid.count / 10) {
+        if !needKey || late, !fresh, bigTiles == 0, count <= max(24, grid.count / 10) {
             let rects = grid.rects(dirty, wide: 8, tall: 1)
             let data = TilePacker.pack(latest.buffer, rects, codec: .exact)
-            if data.reduce(0, { $0 + $1.count }) <= link.bytes(in: 5, Self.liveBytes) {
+            if data.reduce(0, { $0 + $1.count }) <= link.bytes(in: 8, Self.liveBytes) {
                 for i in dirty.indices where dirty[i] { dirty[i] = false; lossy[i] = false }
                 totals.exact += 1
                 sendTiles(rects, data, codec: .exact, refine: false, since: dirtySince)
@@ -322,33 +411,47 @@ public final class Viewer {
         }
         if bigTiles > 0 { bigTiles -= 1 }
 
-        guard let encoder else {  // a browser without video: JPEG, then exact
+        if late {  // no video for the moment: rough pieces, then exact
+            let rects = grid.rects(dirty, wide: 8, tall: 2)
+            let data = TilePacker.rough(latest.buffer, rects)
+            for i in dirty.indices where dirty[i] { dirty[i] = false; lossy[i] = true }
+            fresh = false
+            totals.bridged += 1
+            sendTiles(rects, data, codec: .jpeg, refine: false, since: dirtySince)
+            return refineSoon()
+        }
+        guard encoder != nil else {  // a browser without video: JPEG, then exact
             let rects = grid.rects(dirty, wide: 8, tall: 2)
             let data = TilePacker.pack(latest.buffer, rects, codec: .jpeg)
             for i in dirty.indices where dirty[i] { dirty[i] = false; lossy[i] = true }
             needKey = false
+            fresh = false
             sendTiles(rects, data, codec: .jpeg, refine: false, since: dirtySince)
             return refineSoon()
         }
-        let key = needKey, marked = dirty, since = dirtySince, mine = epoch
+        let key = needKey, marked = dirty, since = dirtySince, newest = latest.time, mine = epoch
+        let undo = { [weak self] in
+            guard let self else { return }
+            for i in marked.indices where marked[i] { self.dirty[i] = true }
+            self.dirtySince = since
+        }
         dirty = Array(repeating: false, count: grid.count)
+        let first = key || fresh
         needKey = false
-        encoding = true
-        encoder.encode(latest.buffer, key: key) { [weak self] out in
-            guard let self, mine == self.epoch else { return }
-            self.encoding = false
+        encode(latest.buffer, key: key, quantiser: first && link.detail != nil ? Self.firstDetail : nil, undo: undo) { [weak self] out in
+            guard let self else { return }
             if let out {
+                self.fresh = false
                 for i in marked.indices where marked[i] { self.lossy[i] = true }
                 if let codec = out.codec { self.peer?.post(json: ["t": "codec", "codec": codec]) }
                 let id = self.takeID()
                 let d = Wire.video(id: id, key: out.key, rects: self.grid.rects(marked), data: out.data)
                 self.totals.video += 1
                 self.videoFrames += 1
-                self.transmit(d, id: id, since: since, refine: false)
+                self.transmit(d, id: id, since: since, newest: newest, refine: false)
             } else {  // skipped by the encoder; it stays to be sent
                 if key { self.needKey = true }
-                for i in marked.indices where marked[i] { self.dirty[i] = true }
-                self.dirtySince = since
+                undo()
                 return self.queue.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
                     if mine == self?.epoch { self?.pump() }
                 }
@@ -376,16 +479,21 @@ public final class Viewer {
         }
         let now = Clock.now
         nudge(latest, now)
-        guard !encoding, !flight.contains(where: \.refine), flight.count <= 1 else { return }
+        // on a long way several pieces may follow each other, as long as they do not queue
+        let under = flight.lazy.filter(\.refine).count
+        guard !encoding || late, under < 4 && flight.count - under <= 1 || link.clear && under < 100 else { return }
+        let piece = link.bytes(in: 8, Self.refineBytes)
+        guard under == 0 || onTheirWay + piece <= link.load(queue: 10) else { return }
         var some = lossy.indices.map { lossy[$0] && !dirty[$0] && now - changed[$0] > Self.still }
         guard some.contains(true) else { return }
         let moving = changed.contains { now - $0 < Self.still }
-        let most = link.bytes(in: 15, Self.refineBytes), budget = moving ? most / 4 : most
+        guard !moving || under == 0 else { return }
+        let budget = moving ? piece / 4 : piece, step = budget < 200_000 ? 4 : 12
         var rects: [TileRect] = [], data: [Data] = [], size = 0
         let all = grid.rects(some, wide: 8, tall: 1)
         some = []
-        for from in stride(from: 0, to: all.count, by: 12) where size < budget {
-            let part = Array(all[from..<min(from + 12, all.count)])
+        for from in stride(from: 0, to: all.count, by: step) where size < budget {
+            let part = Array(all[from..<min(from + step, all.count)])
             let packed = TilePacker.pack(latest.buffer, part, codec: .exact)
             rects += part
             data += packed
@@ -399,14 +507,11 @@ public final class Viewer {
     /// Some hardware decoders show a picture only once the next one arrives.
     /// When things go still, repeat the last picture to push it out.
     private func nudge(_ latest: Frame, _ now: Double) {
-        guard let encoder, !encoding, nudges < 4, !dirty.contains(true),
+        guard encoder != nil, !encoding, nudges < 4, !dirty.contains(true),
               let last = flight.last, !last.refine, now - last.at > rtt + 50 else { return }
         nudges += 1
-        encoding = true
-        let mine = epoch
-        encoder.encode(latest.buffer, key: false) { [weak self] out in
-            guard let self, mine == self.epoch else { return }
-            self.encoding = false
+        encode(latest.buffer, key: false) { [weak self] out in
+            guard let self else { return }
             if let out {
                 self.peer?.post(Wire.video(id: self.takeID(), key: out.key, rects: [], data: out.data))
             }
@@ -418,11 +523,11 @@ public final class Viewer {
 
     private func sendTiles(_ rects: [TileRect], _ data: [Data], codec: TilePacker.Codec, refine: Bool, since: Double) {
         let id = takeID()
-        transmit(Wire.tiles(id: id, refine: refine, codec: codec, rects: rects, data: data), id: id, since: since, refine: refine)
+        transmit(Wire.tiles(id: id, refine: refine, codec: codec, rects: rects, data: data), id: id, since: since, newest: latest?.time ?? since, refine: refine)
     }
 
-    private func transmit(_ d: Data, id: UInt32, since: Double, refine: Bool) {
-        flight.append(Sent(id: id, at: Clock.now, drawn: since, bytes: d.count, refine: refine, alone: flight.isEmpty))
+    private func transmit(_ d: Data, id: UInt32, since: Double, newest: Double, refine: Bool) {
+        flight.append(Sent(id: id, at: Clock.now, drawn: since, newest: newest, bytes: d.count, refine: refine, alone: flight.isEmpty))
         bytes += d.count
         totals.bytes += d.count
         peer?.post(d)
@@ -433,12 +538,16 @@ public final class Viewer {
     private func acked(_ m: [String: Any], _ now: Double) {
         guard let id = (m["id"] as? NSNumber)?.uint32Value, let i = flight.firstIndex(where: { $0.id == id }) else { return }
         let s = flight.remove(at: i)
-        var working = 0.0   // the part the other computer needed, not the network
+        var took = now - s.at   // on the network, there and back
         if let at = Engine.number(m["at"], 0...1e15) {
             let got = Engine.number(m["got"], 0...at) ?? at
-            working = at - got
+            took -= at - got
+            onTrip?(Trip(newest: s.newest, sent: s.at, got: got, shown: at, bytes: s.bytes, refine: s.refine, video: (m["v"] as? Bool) ?? false))
             link.shown(bytes: s.bytes, sent: s.at, got: got, shown: at, alone: s.alone, video: (m["v"] as? Bool) ?? false)
-            if let offset = link.offset { lastShown = at + offset }
+            if let offset = link.offset {
+                lastShown = at + offset
+                took = min(took, got + offset - s.at + rtt / 2)   // a late answer is no late picture
+            }
             if !s.refine, let offset = link.offset {
                 let delay = at + offset - s.drawn
                 if delay > -5, delay < 60_000 {
@@ -448,21 +557,28 @@ public final class Viewer {
             }
         }
         if !s.refine { frames += 1 }
-        adapt(took: now - s.at - working, now: now)
+        if !late { adapt(took: took, now: now) }   // rough pieces are large, that is no trouble
         pump()
     }
 
     private func adapt(took: Double, now: Double) {
         guard let encoder, let shape else { return }
-        congested = took > rtt + 60 ? congested + 1 : 0
+        // many late ones in a moment are a hiccup, which nobody can send around
+        if took <= rtt + 60 { congested = 0 } else {
+            if congested == 0 { troubledSince = now - took }
+            congested += 1
+        }
+        defer { setDetail(of: encoder) }
         let top = min(80_000_000, Int(Double(shape.pixelsWide * shape.pixelsHigh * shape.hz) * 0.35))
         if !rated, let first = link.firstRate(top: top) {
             rated = true
             bitrate = first
-        } else if congested >= 3, now - rateChanged > 300 {
-            bitrate = max(2_000_000, bitrate * 7 / 10)
-        } else if congested == 0, now - rateChanged > 700, bitrate < top {
+        } else if congested >= 3, now - troubledSince > 350, now - rateChanged > 300 {
+            bitrate = max(VideoEncoder.leastBitrate(width: shape.pixelsWide, height: shape.pixelsHigh, fps: shape.hz), bitrate * 7 / 10)
+            rougher = min(4, rougher + 1)
+        } else if congested == 0, now - rateChanged > 700, bitrate < top || rougher > 0 {
             bitrate = min(top, bitrate * 11 / 10)
+            rougher = max(0, rougher - 1)
         } else { return }
         rateChanged = now
         congested = 0
@@ -481,12 +597,23 @@ public final class Viewer {
         note()
         delays = []
         link.nextSecond()
+        if late, Clock.now - lateSince > 5000, let shape, let new = makeEncoder(shape) {  // that one is lost
+            turn += 1
+            encoding = false
+            late = false
+            if let encoder { DispatchQueue.global(qos: .utility).async { encoder.stop() } }  // which may wait for it
+            encoder = new
+            needKey = true   // what is on their screen already is right
+            pump()
+        }
         bytes = 0; frames = 0; videoFrames = 0
         if startedAt > 0, latest == nil, encoder != nil || hello?.video == false, Clock.now - startedAt > 4000 {
             failed("The extra screen sent no picture, trying again")
         }
-        if let old = flight.first, Clock.now - old.at > 3000 {
-            let stuck = flight.count >= room
+        // Unanswered though later beats were: the page lost it. If those are
+        // missing too it is the connection, and everything is still to come.
+        if let old = flight.first, Clock.now - old.at > 3000, link.answered > old.at + 1000 {
+            let stuck = full
             flight = []
             if stuck {           // the page lost track; start clean
                 needKey = true

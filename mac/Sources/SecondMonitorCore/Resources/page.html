@@ -58,6 +58,9 @@ let waiting = new Map();                 // video pictures being decoded: id -> 
 let round = 0;                           // grows when the picture starts over
 const number = +new URLSearchParams(location.search).get('screen') || 1;  // several windows, several screens
 let hz = 60, canVideo = false, quietAt = 0, sentView = '';
+// The other end of the app's own codec, put in by the version written in Blood.
+const CODEC = '%CODEC%';
+let ownModule = null, own = null;
 
 // ---- words
 function say(title, text, code) {
@@ -91,7 +94,7 @@ addEventListener('resize', () => {
   sizing = setTimeout(() => {
     if (document.hidden || innerWidth < 200 || innerHeight < 120) return;  // minimised
     const v = view(), s = JSON.stringify(v);
-    if (scr && s !== sentView) { sentView = s; send({t: 'view', ...v, name: name(), video: canVideo}); }
+    if (scr && s !== sentView) { sentView = s; send({t: 'view', ...v, name: name(), video: canVideo, own: !!ownModule}); }
   }, 400);
 });
 
@@ -110,7 +113,7 @@ function begin(m) {
   scr = m; W = m.w; H = m.h; T = m.tile; cols = Math.ceil(W / T);
   canvas.width = W; canvas.height = H;
   newest = new Uint32Array(cols * Math.ceil(H / T));
-  waiting.clear(); closeDecoder(); codec = '';
+  waiting.clear(); closeDecoder(); codec = ''; openOwn();
   pointer.on = false;
   $('card').hidden = true; $('stage').hidden = false; $('bar').hidden = false;
   document.body.classList.add('on');
@@ -163,6 +166,30 @@ function video(v, b, got) {
   try { dec.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: id, data: new Uint8Array(b, 8 + n * 8)})); }
   catch (e) { console.warn('decode', e.message); closeDecoder(); waiting.clear(); send({t: 'key'}); }
 }
+/** Our own codec: it holds the whole picture, and a message says what became of it. */
+function openOwn() {
+  own = null;
+  if (!ownModule) return;
+  const x = new WebAssembly.Instance(ownModule, {}).exports; x.__wasm_call_ctors?.();
+  const words = (W + 3) * (H + 1), most = cols * Math.ceil(H / T) * 4, room = 1000000;
+  const key = x.codec_new(W, H), pic = x.blood_alloc(words * 4, 16) >>> 0, list = x.blood_alloc(most * 4, 16) >>> 0, msg = x.blood_alloc(room, 16) >>> 0;
+  const m = x.memory.buffer;   // it does not grow from here on
+  own = {x, key, words, most, pic, list, msg, bad: false, into: new Uint8Array(m, msg, room), rects: new Uint32Array(m, list, most),
+    image: new ImageData(new Uint8ClampedArray(m, pic, words * 4), W + 3, H + 1)};
+}
+function coded(v, b, got) {
+  const id = v.getUint32(4, true), hidden = v.getUint8(1) & 4, o = own, size = b.byteLength - 8;
+  if (!o) return;
+  if (hidden) o.bad = false;
+  let n = -1;
+  if (!o.bad) { o.into.set(new Uint8Array(b, 8)); n = o.x.codec_decode(o.key, o.msg, size, o.pic, o.words, o.list, o.most); }
+  if (n < 0) { if (!o.bad) { o.bad = true; console.warn('codec'); send({t: 'key'}); } return ack(id, got, false); }   // until it starts afresh
+  if (hidden) return;
+  const rects = o.rects.subarray(0, n * 4);
+  claim(id, rects);
+  cover(id, rects, (x, y, w, h) => ctx.putImageData(o.image, -2, -1, x + 2, y + 1, w, h));   // black edges: two left, one on top
+  ack(id, got, false);
+}
 async function tiles(v, b, got) {
   const n = v.getUint16(2, true), id = v.getUint32(4, true), jpeg = v.getUint8(1) >> 1 & 1, mine = round;
   const rects = new Uint16Array(n * 4), sizes = [];
@@ -211,11 +238,13 @@ function connect() {
   if (over) return;
   const s = ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws');
   s.binaryType = 'arraybuffer';
-  s.onopen = () => {
+  s.onopen = async () => {
+    await known;
+    if (s !== ws || s.readyState !== 1) return;
     tries = 0;
     const v = view(); sentView = JSON.stringify(v);
     let token; try { token = localStorage.getItem('token'); } catch {}
-    send({t: 'hello', build: '%BUILD%', token, name: name(), video: canVideo, screen: number, ...v});
+    send({t: 'hello', build: '%BUILD%', token, name: name(), video: canVideo, own: !!ownModule, screen: number, ...v});
   };
   s.onmessage = e => {
     if (typeof e.data !== 'string') {
@@ -223,6 +252,7 @@ function connect() {
       switch (v.getUint8(0)) {
         case 1: return video(v, e.data, got);
         case 2: return void tiles(v, e.data, got);
+        case 5: return coded(v, e.data, got);
         case 3: pointer.on = !!v.getUint8(1); pointer.x = v.getFloat32(4, true); pointer.y = v.getFloat32(8, true); return pointer.draw();
         case 4: {
           [pointer.hx, pointer.hy, pointer.w, pointer.h] = [4, 8, 12, 16].map(o => v.getFloat32(o, true));
@@ -302,13 +332,15 @@ let lock;
 async function wake() { try { if (!lock || lock.released) lock = await navigator.wakeLock.request('screen'); } catch {} }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && scr) { wake(); dispatchEvent(new Event('resize')); } });
 
-(async () => {
+// Learned while the connection is made, as both take a moment.
+const known = (async () => {
+  if (CODEC[0] !== '%') try { ownModule = await WebAssembly.compile(Uint8Array.from(atob(CODEC), c => c.charCodeAt(0))); } catch (e) { console.warn('codec', e.message); }
   try { canVideo = (await VideoDecoder.isConfigSupported({codec: 'avc1.640033', codedWidth: 1920, codedHeight: 1200})).supported === true; } catch {}
   if (!new URLSearchParams(location.search).has('hz')) {  // how fast this display refreshes
     const t = await Promise.race([new Promise(done => { const at = []; const f = n => at.push(n) < 24 ? requestAnimationFrame(f) : done(at); requestAnimationFrame(f); }),
       new Promise(done => setTimeout(done, 700))]);
     if (t) { const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b); hz = 1000 / d[d.length >> 1]; }
   } else hz = +new URLSearchParams(location.search).get('hz') || 60;
-  connect();
 })();
+connect();
 </script>

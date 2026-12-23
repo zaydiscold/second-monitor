@@ -1,0 +1,199 @@
+namespace codec
+
+const BLACK: u32 = 0xff000000
+const COPY: u8 = 0
+const NEW: u8 = 1
+const REFINE: u8 = 2
+const PHOTO: u8 = 3
+const REMAP: u8 = 4
+const MOVES: u64 = 8
+
+// Everything both ends learn and keep from one message to the next.
+pub struct Model {
+    square: [u16; 4]
+    whole: [u16; 16]
+    whole_move: u16
+    copied: [u16; 8]
+    kind: [u16; 80]
+    same_move: [u16; 4]
+    move_tree: [u16; 8]
+    reset: u16
+    more: [u16; 8]
+    run_all: [u16; 8]
+    run_len: [u16; 256]
+    chunk: [u16; 8]
+    kept: [u16; 32]
+    first: [u16; 64]
+    second: [u16; 64]
+    near: [u16; 32]
+    cached: u16
+    gray: u16
+    level: [u32; 3]
+    levels: [u32; 24]
+    cache: [u32; 256]
+}
+
+priv fn new_model() -> Model {
+    let h = 32768u16
+    Model {
+        square: [h; 4], whole: [h; 16], whole_move: h, copied: [h; 8], kind: [h; 80], same_move: [h; 4], move_tree: [h; 8], reset: h,
+        more: [h; 8], run_all: [h; 8], run_len: [h; 256], chunk: [h; 8], kept: [h; 32], first: [h; 64], second: [h; 64], near: [h; 32],
+        cached: h, gray: h, level: [256u32; 3], levels: [128u32; 24], cache: [0u32; 256],
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn log2(x: u64) -> u64 { 63 - x.leading_zeros() }
+
+@inline(always)
+@overflow(wrap)
+priv fn slot(x: u32, bits: u32) -> u64 { ((x * 0x9e3779b1) >> (32 - bits)).to_u64() }
+
+// Where the colours last seen after these five neighbours are kept: 32768 pairs.
+@inline(always)
+@overflow(wrap)
+priv fn context(ww: u32, w: u32, n: u32, nw: u32, ne: u32) -> u64 {
+    let h = ww.to_u64() * 0xa0761d6478bd642f + w.to_u64() * 0x9e3779b97f4a7c15 + n.to_u64() * 0xc2b2ae3d27d4eb4f + nw.to_u64() * 0x165667b19e3779f9 + ne.to_u64() * 0xd6e8feb86659fd93
+    (((h ^ (h >> 29)) * 0xff51afd7ed558ccd) >> 49) * 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn median(a: u32, b: u32, c: u32) -> u32 {
+    let hi = if a > b { a } else { b }
+    let lo = if a > b { b } else { a }
+    if c >= hi { lo } else if c <= lo { hi } else { a + b - c }
+}
+
+// Difference 0..255 (wrapped) as a short code for its size: Golomb and Rice, k from the recent mean.
+@inline(always)
+@overflow(wrap)
+priv fn rice(mut c: Coder, mut buf: [u8], mut state: u32, d: u32, enc: bool) -> u32 {
+    let k = 0u64
+    while k < 7 && (16u32 << k.to_u32()) < state { k += 1 }
+    let f = 0u64
+    if enc {
+        let v = d & 255
+        f = (if v < 128 { v * 2 } else { (255 - v) * 2 + 1 }).to_u64()
+        let u = f >> k
+        if u < 12 {
+            let _ = plain(mut c, mut buf, (1u64 << u) | ((f & ((1u64 << k) - 1)) << (u + 1)), u + 1 + k, true)
+        } else {
+            let _ = plain(mut c, mut buf, f << 12, 20, true)
+        }
+    } else {
+        let u = 0u64
+        while u < 12 && plain(mut c, mut buf, 0, 1, false) == 0 { u += 1 }
+        f = if u < 12 { (u << k) | plain(mut c, mut buf, 0, k, false) } else { plain(mut c, mut buf, 0, 8, false) }
+        // Up to 11 * 128 + 127 from damaged input, so the state stays small either way.
+    }
+    state = state + f.to_u32() - (state >> 4)
+    if state == 0 { state = 1 }
+    let half = (f >> 1).to_u32()
+    if (f & 1) == 1 { (255 - half) & 255 } else { half & 255 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn join(r: u32, g: u32, b: u32) -> u32 { (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | BLACK }
+
+@inline(never)
+@overflow(wrap)
+priv fn literal(mut c: Coder, mut buf: [u8], mut m: Model, px: u32, w: u32, n: u32, nw: u32, enc: bool) -> u32 {
+    let r0 = median(w & 255, n & 255, nw & 255)
+    let g0 = median((w >> 8) & 255, (n >> 8) & 255, (nw >> 8) & 255)
+    let b0 = median((w >> 16) & 255, (n >> 16) & 255, (nw >> 16) & 255)
+    let g = (((px >> 8) & 255) - g0) & 255
+    let r = ((px & 255) - r0 - g) & 255
+    let b = (((px >> 16) & 255) - b0 - g) & 255
+    let gray = bit(mut c, mut buf, mut m.gray, r == 0 && b == 0, enc)
+    g = rice(mut c, mut buf, mut m.level[1], g, enc)
+    if gray { return join(r0 + g, g0 + g, b0 + g) }
+    r = rice(mut c, mut buf, mut m.level[0], r, enc)
+    b = rice(mut c, mut buf, mut m.level[2], b, enc)
+    join(r0 + r + g, g0 + g, b0 + b + g)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+@inline(always)
+@overflow(wrap)
+priv fn photo(mut c: Coder, mut buf: [u8], mut m: Model, px: u32, w: u32, n: u32, nw: u32, ne: u32, enc: bool) -> u32 {
+    let wg = (w >> 8) & 255
+    let ng = (n >> 8) & 255
+    let cg = (nw >> 8) & 255
+    let busy = apart(wg, cg) + apart(ng, cg) + apart(ng, (ne >> 8) & 255)
+    let k = if busy == 0 { 0u64 } else { log2(busy.to_u64()) + 1 }
+    let at = (if k > 7 { 7u64 } else { k }) * 3
+    let r0 = median(w & 255, n & 255, nw & 255)
+    let g0 = median(wg, ng, cg)
+    let b0 = median((w >> 16) & 255, (n >> 16) & 255, (nw >> 16) & 255)
+    let g = rice(mut c, mut buf, mut m.levels[at + 1], (((px >> 8) & 255) - g0) & 255, enc)
+    let r = rice(mut c, mut buf, mut m.levels[at], ((px & 255) - r0 - g) & 255, enc)
+    let b = rice(mut c, mut buf, mut m.levels[at + 2], (((px >> 16) & 255) - b0 - g) & 255, enc)
+    join(r0 + r + g, g0 + g, b0 + b + g)
+}
+
+// One pixel from what is around it. `no` is a colour it cannot be, 0 for none.
+@inline(never)
+@overflow(wrap)
+priv fn pixel(mut c: Coder, mut buf: [u8], mut m: Model, mut seen: [u32], px: u32, ww: u32, w: u32, n: u32, nw: u32, ne: u32, no: u32, enc: bool) -> u32 {
+    let t = context(ww, w, n, nw, ne)
+    let one = seen[t]
+    let a = one | BLACK
+    let b = seen[t + 1] | BLACK
+    let sure = (one >> 24).to_u64()
+    let q = (if w == n { 1u64 } else { 0u64 }) | (if n == ne { 2u64 } else { 0u64 }) | (if n == nw { 4u64 } else { 0u64 }) | (if w == nw { 8u64 } else { 0u64 })
+    let at = (sure * 16 + q) & 63
+    if a != no && bit(mut c, mut buf, mut m.first[at], px == a, enc) {
+        if sure < 3 { seen[t] = one + 0x1000000 }
+        return a
+    }
+    let got = 0u32
+    if b != no && b != a && bit(mut c, mut buf, mut m.second[at], px == b, enc) {
+        got = b
+    } else if w != no && w != a && w != b && bit(mut c, mut buf, mut m.near[q], px == w, enc) {
+        got = w
+    } else if n != no && n != a && n != b && n != w && bit(mut c, mut buf, mut m.near[16 + q], px == n, enc) {
+        got = n
+    } else {
+        let i = if enc { slot(px, 8) } else { 0u64 }
+        if bit(mut c, mut buf, mut m.cached, enc && m.cache[i] == px, enc) {
+            i = plain(mut c, mut buf, i, 8, enc)
+            got = m.cache[i & 255] | BLACK
+        } else {
+            got = literal(mut c, mut buf, mut m, px, w, n, nw, enc)
+            m.cache[slot(got, 8)] = got
+        }
+    }
+    // The newest colour first, the one before it second. Two top bits count hits.
+    if got != a {
+        seen[t + 1] = one & 0xffffff
+        seen[t] = got & 0xffffff
+    } else if sure < 3 {
+        seen[t] = one + 0x1000000
+    }
+    got
+}
+
+// How many of `most` pixels a run covers, when it is not all: 0 <= v < most.
+@inline(never)
+@overflow(wrap)
+priv fn length(mut c: Coder, mut buf: [u8], mut m: Model, most: u64, v: u64, enc: bool) -> u64 {
+    let top = log2(most)
+    let at = (if top > 7 { 7u64 } else { top }) * 32
+    let size = if enc { log2(v + 1) } else { 0u64 }
+    let k = 0u64
+    while k < top && bit(mut c, mut buf, mut m.run_len[(at + k) & 255], k < size, enc) { k += 1 }
+    let r = 1u64
+    let i = k
+    while i > 0 {
+        i -= 1
+        let one = bit(mut c, mut buf, mut m.run_len[(at + 16 + i) & 255], (((v + 1) >> i) & 1) == 1, enc)
+        r = r * 2 + (if one { 1u64 } else { 0u64 })
+    }
+    r - 1
+}

@@ -1,0 +1,509 @@
+/// Everything about one Mac being a host: lets browsers in and gives each a
+/// screen of its own. One thread, one line of events, nothing shared.
+namespace app
+
+@derive(Copy, Eq)
+priv enum Role { Asking, Socket, Over }
+
+/// A connection.
+priv struct Conn { id: u64, secure: bool, address: str, role: Role, since: f64, buffer: std.bytes.Bytes, message: std.bytes.Bytes }
+
+/// A computer that is not known yet, waiting for an answer on this Mac.
+priv struct Ask { peer: u64, hello: Hello, number: u64, code: str, since: f64 }
+
+pub struct Engine {
+    settings: Settings
+    page: std.bytes.Bytes
+    build: str
+    conns: Vec<Conn>
+    pub viewers: Vec<Viewer>
+    wall: Wall
+    waiting: Option<Ask>
+    last_prompt: f64 = -1000000000.0
+    ports: Vec<u64>             // left to try
+    listening: bool = false
+    pub problem: str
+    menu: str
+    menu_at: f64 = 0.0
+    places: Vec<str>            // this Mac's addresses
+    closing_at: f64 = 0.0
+    pub over: bool = false
+    /// A drawn scene in place of screens, for benchmarks and tests.
+    scene: str
+    /// Let everybody in, for the same.
+    open: bool
+    pub tracing: bool = false
+}
+
+pub fn Engine.new(folder: str, scene: str, open: bool) -> Engine needs { Apple, std.sys.Fs } {
+    let nothing: [u8; 0] = []
+    let raw = std.bytes.Bytes.zeroed(Apple.page(mut nothing))
+    let _ = Apple.page(mut raw.slice_mut(0, raw.len()))
+    let text = raw.to_str() ?? "Page missing"
+    let wasm = std.bytes.Bytes.zeroed(Apple.decoder(mut nothing))
+    let _ = Apple.decoder(mut wasm.slice_mut(0, wasm.len()))
+    let build: str = hash("$text${std.enc.base64_str(wasm, .Standard)}")[0..12].clone()   // both ends of the codec must match
+    let page = std.bytes.Bytes.new()
+    page.push_str(text.replace("%BUILD%", build).replace("%CODEC%", std.enc.base64_str(wasm, .Standard)))
+    Engine { settings: Settings.load(folder), page: move page, build: move build, conns: [], viewers: [], wall: Wall.new(), waiting: .None,
+        ports: [7443, 7543, 7643, 9443], problem: "", menu: "", places: [], scene: scene.clone(), open }
+}
+
+// ---- on and off
+
+pub fn Engine.listen(mut e: Engine) needs { Apple, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let port = e.settings.port
+    e.listening = false
+    Apple.unlisten(1)
+    for fresh in 0..2u64 {
+        let .Some(it) = certificate(e.settings.folder, fresh == 1) else { continue }
+        let how = Apple.listen(0, port, it.0, it.1)
+        if how == 2 { e.problem = "This Mac did not open port $port" ; return }
+        if how == 0 {
+            e.problem = ""
+            if e.settings.plain && Apple.listen(1, port + 1, [], []) != 0 { e.problem = "This Mac did not open port ${port + 1}" }
+            return
+        }
+    }
+    e.problem = "The certificate could not be made"
+}
+
+/// Another program has the port.
+priv fn Engine.move_on(mut e: Engine) needs { Apple, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    while e.ports.len() > 0 {
+        let next = e.ports.remove(0) ?? 0
+        if next == e.settings.port { continue }
+        e.settings.port = next
+        e.settings.save()
+        e.listen()
+        return
+    }
+    e.listening = false
+    e.problem = "Every port this app uses is taken by other programs"
+}
+
+pub fn Engine.stop(mut e: Engine, at: f64) needs { Apple, Mac } {
+    if e.closing_at > 0.0 { return }
+    // Not "off": the page keeps looking, and is back when we are.
+    for i in 0..e.viewers.len() {
+        let peer = e.viewers[i].peer
+        e.viewers[i].detach()
+        if peer != 0 { hang_up(peer) }
+    }
+    Apple.unlisten(0)
+    Apple.unlisten(1)
+    e.wall.remove_all()
+    e.closing_at = at + 150.0   // what was said gets out first
+}
+
+/// Tell a browser that this is the end, in the words of WebSocket.
+priv fn hang_up(peer: u64) needs { Apple } { Apple.send(peer, [0x88, 2, 3, 0xE8], [], 2) }
+
+/// One screen, or all of them for 0.
+pub fn Engine.disconnect(mut e: Engine, id: u64, at: f64) needs { Apple } {
+    let who: Vec<u64> = []
+    for v in e.viewers { if v.peer != 0 && (id == 0 || v.id == id) { who.push(v.peer) } }
+    for p in who { say(p, "{\"t\":\"off\"}") ; hang_up(p) ; e.left(p, true, at) }
+}
+
+pub fn Engine.forget_all(mut e: Engine, at: f64) needs { Apple, std.sys.Fs } {
+    e.disconnect(0, at)
+    e.settings.paired.clear()
+    e.settings.screens.clear()
+    e.settings.scales.clear()
+    e.settings.save()
+}
+
+// ---- events
+
+pub fn Engine.handle(mut e: Engine, ev: Event, data: [u8], at: f64) needs { Apple, Mac, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match ev.kind {
+        .None | .Line => {},
+        .Listening => if ev.who == 0 { e.listening = true },
+        .NotListening => if ev.a == 1 { e.move_on() } else { e.problem = (std.text.from_utf8_slice(data) ?? "") },
+        .Opened => {
+            if !nearby(data) || e.conns.len() >= 32 { Apple.close(ev.who) ; return }
+            e.conns.push(Conn { id: ev.who, secure: ev.a == 1, address: address_text(data), role: .Asking, since: at,
+                buffer: std.bytes.Bytes.new(), message: std.bytes.Bytes.new() })
+        },
+        .Data => e.heard(ev.who, ev.a == 1, data, ev.at),
+        .Closed => { Apple.close(ev.who) ; e.left(ev.who, false, at) },
+        .Picture => {
+            let i = e.viewer(ev.who)
+            if i < e.viewers.len() { e.viewers[i].took(ev, data) } else { Apple.frame_free(ev.frame) }
+        },
+        .Blind => {
+            let i = e.viewer(ev.who)
+            if i < e.viewers.len() && e.viewers[i].run == ev.a && e.viewers[i].running { e.viewers[i].failed(std.text.from_utf8_slice(data) ?? "", at) }
+        },
+        .Encoded => {
+            let i = e.viewer(ev.who)
+            if i < e.viewers.len() { e.viewers[i].encoded(ev.a, ev.b, ev.c == 0, data, at) }
+        },
+        .Pointer => for v in e.viewers { v.pointer_shape(data) },
+        .Menu => e.chosen(ev.who, at),
+        .Quit => e.stop(at),
+    }
+}
+
+priv fn Engine.viewer(e: Engine, id: u64) -> u64 {
+    for i in 0..e.viewers.len() { if e.viewers[i].id == id { return i } }
+    e.viewers.len()
+}
+priv fn Engine.conn(e: Engine, id: u64) -> u64 {
+    for i in 0..e.conns.len() { if e.conns[i].id == id { return i } }
+    e.conns.len()
+}
+
+/// Bytes from a connection.
+priv fn Engine.heard(mut e: Engine, id: u64, sealed: bool, data: [u8], at: f64) needs { Apple, std.sys.Fs, std.sys.Random } {
+    let i = e.conn(id)
+    if i == e.conns.len() || e.conns[i].role == .Over { return }
+    e.conns[i].buffer.push_bytes(data)
+    if e.conns[i].role == .Asking {
+        let .Some(end) = head_end(e.conns[i].buffer) else {
+            if e.conns[i].buffer.len() > 16384 { e.reply(i, "400 Bad Request", "text/plain", [], "") }
+            return
+        }
+        let asked = parse_request(e.conns[i].buffer.view_of()[0..end])
+        e.conns[i].buffer = after(e.conns[i].buffer, end)
+        match asked {
+            .Err(answer) => { e.reply(i, answer, "text/plain", [], "") ; return },
+            .Ok(r) => if !e.route(i, r, sealed) { return },
+        }
+    }
+    e.frames(id, at)
+}
+priv fn after(b: [u8], from: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len() - from)
+    out.push_bytes(b[from..])
+    out
+}
+
+priv fn Engine.reply(mut e: Engine, i: u64, status: str, kind: str, body: [u8], extra: str) needs { Apple } {
+    e.conns[i].role = .Over
+    Apple.send(e.conns[i].id, reply_head(status, kind, body.len(), extra), body, 1)
+}
+
+/// Whether it became a WebSocket.
+priv fn Engine.route(mut e: Engine, i: u64, r: Request, sealed: bool) -> bool needs { Apple } {
+    let secure = e.conns[i].secure
+    if secure && !sealed {
+        // only ever to ourselves: the name must look like one, with our port
+        if !plain_host(r.host) { e.reply(i, "400 Bad Request", "text/plain", [], "") ; return false }
+        e.reply(i, "307 Temporary Redirect", "text/plain", "Use https://${r.host}/", "Location: https://${r.host}/\r\n")
+        return false
+    }
+    if r.path == "/" {
+        e.conns[i].role = .Over
+        Apple.send(e.conns[i].id, reply_head("200 OK", "text/html; charset=utf-8", e.page.len(), ""), e.page, 1)
+        return false
+    }
+    if r.path != "/ws" { e.reply(i, "404 Not Found", "text/plain", [], "") ; return false }
+    // another web page may open a socket here, but not hide its origin
+    let ours = "http${if secure { "s" } else { "" }}://${r.host}"
+    if r.upgrade != "websocket" || r.key == "" || r.host == "" || r.origin != ours { e.reply(i, "403 Forbidden", "text/plain", [], "") ; return false }
+    e.conns[i].role = .Socket
+    Apple.send(e.conns[i].id, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(r.key)}\r\n\r\n", [], 0)
+    true
+}
+
+/// Takes the WebSocket messages out of what a connection sent.
+priv fn Engine.frames(mut e: Engine, id: u64, at: f64) needs { Apple, std.sys.Fs, std.sys.Random } {
+    let used = 0u64
+    loop {
+        let i = e.conn(id)   // a message may have ended it
+        if i == e.conns.len() || e.conns[i].role != .Socket { return }
+        match next_frame(e.conns[i].buffer.view_of()[used..]) {
+            .More => { if used > 0 { e.conns[i].buffer = after(e.conns[i].buffer, used) } ; return },
+            .Bad => { Apple.close(id) ; e.left(id, false, at) ; return },
+            .Frame { opcode, final, size, body } => {
+                used += size
+                if opcode <= 2 {
+                    if e.conns[i].message.len() + body.len() > 65536 { Apple.close(id) ; e.left(id, false, at) ; return }
+                    e.conns[i].message.push_bytes(body)
+                    if final {
+                        let m = std.json.Value.parse_bytes(e.conns[i].message) ?? std.json.Value.Null
+                        e.conns[i].message.clear()
+                        e.told(id, m, at)
+                    }
+                } else if opcode == 8 { hang_up(id) ; e.left(id, true, at) ; return }
+                else if opcode == 9 {
+                    let head = std.bytes.Bytes.with_capacity(10)
+                    frame_head(mut head, 10, body.len())
+                    Apple.send(id, head, body, 0)
+                }
+            },
+        }
+    }
+}
+
+/// A connection is gone.
+priv fn Engine.left(mut e: Engine, id: u64, clean: bool, at: f64) needs { Apple } {
+    let i = e.conn(id)
+    if i == e.conns.len() { return }
+    let _ = try e.conns.remove(i)
+    if e.waiting is .Some(w) && w.peer == id { e.waiting = .None ; Apple.unask() }
+    for k in 0..e.viewers.len() {
+        if e.viewers[k].peer != id { continue }
+        e.viewers[k].detach()
+        // keep the screen through a Wi-Fi hiccup or a page reload
+        e.viewers[k].gone_at = at + (if clean { 4000.0 } else { 30000.0 })
+    }
+}
+
+// ---- messages
+
+priv fn number(m: std.json.Value, key: str, low: f64, high: f64) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    let .Some(x) = v.as_f64() else { return .None }
+    if x >= low && x <= high { .Some(x) } else { .None }
+}
+priv fn text(m: std.json.Value, key: str) -> str {
+    let .Some(v) = m.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+priv fn yes(m: std.json.Value, key: str) -> bool {
+    let .Some(v) = m.get_view(key) else { return false }
+    v.as_bool() ?? false
+}
+
+pub fn parse_hello(m: std.json.Value) -> Option<Hello> {
+    let .Some(w) = number(m, "w", 320.0, 16384.0) else { return .None }
+    let .Some(h) = number(m, "h", 240.0, 16384.0) else { return .None }
+    let .Some(dpr) = number(m, "dpr", 0.25, 8.0) else { return .None }
+    let .Some(hz) = number(m, "hz", 1.0, 1000.0) else { return .None }
+    let name = ""
+    let n = 0u64
+    for c in text(m, "name").chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '(' || c == ')' || c == '.' || c == '_' || c == '-' || (c >= 0xC0 && c < 0x250)
+        if good && n < 40 { std.text.push_char(mut name, std.text.Char(c)) ; n += 1 }
+    }
+    if n == 0 { name = "A browser" }
+    let sw = number(m, "sw", 1.0, 16384.0) ?? w
+    let sh = number(m, "sh", 1.0, 16384.0) ?? h
+    .Some(Hello { w: w.to_u64(), h: h.to_u64(), display: "${sw.to_u64()}x${sh.to_u64()}", dpr, hz: hz.to_u64(), video: yes(m, "video"), own: yes(m, "own"), name: move name })
+}
+
+/// Something a browser said.
+priv fn Engine.told(mut e: Engine, id: u64, m: std.json.Value, at: f64) needs { Apple, std.sys.Fs, std.sys.Random } {
+    let kind = text(m, "t")
+    if kind == "hello" { e.asked(id, m, at) ; return }
+    let i = 0u64
+    while i < e.viewers.len() && e.viewers[i].peer != id { i += 1 }
+    if i == e.viewers.len() { return }
+    e.viewers[i].heard = at
+    if kind == "ack" {
+        let .Some(n) = number(m, "id", 0.0, 4294967295.0) else { return }
+        let shown = number(m, "at", 0.0, 1000000000000000.0) ?? -1.0
+        let got = number(m, "got", 0.0, shown.max(0.0)) ?? shown
+        e.viewers[i].acked(n.to_u32(), got, shown, yes(m, "v"), at)
+    } else if kind == "hb" {
+        let .Some(s) = number(m, "s", 0.0, 1000000000000000.0) else { return }
+        let .Some(c) = number(m, "c", 0.0, 1000000000000000.0) else { return }
+        e.viewers[i].link.beat(s, c, at)
+    } else if kind == "key" {
+        e.viewers[i].need_key = true
+        e.viewers[i].recode = true
+        e.viewers[i].mark_all(at)
+    } else if kind == "view" {
+        let .Some(h) = parse_hello(m) else { return }
+        let video = h.video == e.viewers[i].hello.video
+        e.viewers[i].hello = move h
+        e.viewers[i].scale = e.settings.scale(e.viewers[i].id, e.viewers[i].hello.display)
+        if e.viewers[i].latest == 0 || !video || e.viewers[i].wanted() != e.viewers[i].shape { e.viewers[i].start_picture(at) }
+    } else if kind == "scale" {
+        let .Some(s) = number(m, "scale", 1.0, 3.0) else { return }
+        e.settings.set_scale(e.viewers[i].id, e.viewers[i].hello.display, s)
+        e.settings.save()
+        e.viewers[i].scale = .Some(s)
+        e.viewers[i].start_picture(at)
+    }
+}
+
+/// A browser wants to be a screen.
+priv fn Engine.asked(mut e: Engine, id: u64, m: std.json.Value, at: f64) needs { Apple, std.sys.Fs, std.sys.Random } {
+    for v in e.viewers { if v.peer == id { return } }
+    if e.waiting is .Some(w) && w.peer == id { return }
+    let .Some(h) = parse_hello(m) else { hang_up(id) ; e.left(id, true, at) ; return }
+    // a tab left open across an update of the app still runs the old page
+    let build = text(m, "build")
+    if build != "" && build != e.build { say(id, "{\"t\":\"reload\"}") ; return }
+    // one computer can show several screens: /?screen=2 in a second window
+    let which = (number(m, "screen", 1.0, 9.0) ?? 1.0).to_u64()
+    if e.open { e.seat(id, move h, "test", which, at) ; return }
+    let secret = hash(text(m, "token"))
+    if e.settings.knows(secret) { e.seat(id, move h, secret, which, at) ; return }
+    if e.waiting.is_some() || at - e.last_prompt < 3000.0 { say(id, "{\"t\":\"wait\"}") ; return }
+    e.last_prompt = at
+    let raw = std.sys.Random.bytes(4) ?? []
+    if raw.len() < 4 { return }
+    let n = std.bytes.load_u32_le(raw, 0) % 10000
+    let code = "${n / 1000}${n / 100 % 10}${n / 10 % 10}${n % 10}"
+    say(id, "{\"t\":\"pair\",\"code\":\"$code\"}")
+    let i = e.conn(id)
+    let from = if i < e.conns.len() { e.conns[i].address.clone() } else { "" }
+    if e.scene == "" { Apple.ask("${h.name} at $from", code) }
+    e.waiting = .Some(Ask { peer: id, hello: move h, number: which, code: move code, since: at })
+}
+
+/// The person at this Mac said yes or no.
+pub fn Engine.answer(mut e: Engine, allow: bool, at: f64) needs { Apple, std.sys.Fs, std.sys.Random } {
+    let .Some(w) = std.mem.replace(mut e.waiting, .None) else { return }
+    let token = if allow { random_hex(32) ?? "" } else { "" }
+    if token == "" { say(w.peer, "{\"t\":\"refused\"}") ; hang_up(w.peer) ; e.left(w.peer, true, at) ; return }
+    let secret = hash(token)
+    e.settings.paired.push((secret.clone(), w.hello.name.clone()))
+    e.settings.save()
+    say(w.peer, "{\"t\":\"token\",\"token\":\"$token\"}")
+    let Ask { peer, hello, number, .. } = move w
+    e.seat(peer, move hello, secret, number, at)
+}
+
+/// Gives a browser its screen, the one it had if it was here before.
+priv fn Engine.seat(mut e: Engine, peer: u64, move h: Hello, computer: str, number: u64, at: f64) needs { Apple, std.sys.Fs } {
+    let key = if number == 1 { computer.clone() } else { "$computer#$number" }
+    let i = 0u64
+    while i < e.viewers.len() && e.viewers[i].key != key { i += 1 }
+    if i == e.viewers.len() {
+        let busy: Vec<u64> = []
+        for v in e.viewers { busy.push(v.id) }
+        let place = e.settings.seat(key, busy)
+        e.settings.save()
+        e.viewers.push(Viewer.new(place.0, key, place.1, e.scene))
+        e.viewers[i].tracing = e.tracing
+    }
+    let old = e.viewers[i].peer
+    if old != 0 {
+        say(old, "{\"t\":\"replaced\"}")
+        hang_up(old)
+        e.left(old, true, at)
+    }
+    e.viewers[i].gone_at = 0.0
+    e.viewers[i].scale = e.settings.scale(e.viewers[i].id, h.display)
+    e.viewers[i].attach(peer, move h, at)
+}
+
+// ---- time
+
+/// Does whatever is due, and returns when something will be again.
+pub fn Engine.step(mut e: Engine, at: f64) -> f64 needs { Apple, Mac } {
+    if e.closing_at > 0.0 {
+        if at >= e.closing_at { e.over = true }
+        return e.closing_at
+    }
+    let next = FAR
+    let i = 0u64
+    while i < e.viewers.len() {
+        let id = e.viewers[i].id
+        if e.viewers[i].peer == 0 && e.viewers[i].gone_at > 0.0 {
+            if at >= e.viewers[i].gone_at {
+                e.wall.remove(id)
+                let _ = try e.viewers.remove(i)
+                continue
+            }
+            next = next.min(e.viewers[i].gone_at)
+        }
+        let display = if e.viewers[i].running { e.wall.display(id) } else { 0 }
+        next = next.min(e.viewers[i].step(display, at))
+        if e.viewers[i].want is .Some(shape) {
+            e.viewers[i].want = .None
+            if e.wall.shape_of(id) == shape { e.viewers[i].begin(shape, e.wall.display(id), at) ; next = at }
+            else { e.wall.want(id, shape, e.viewers[i].side) }
+        }
+        if e.viewers[i].lost {
+            e.viewers[i].lost = false
+            let peer = e.viewers[i].peer
+            Apple.close(peer)
+            e.left(peer, false, at)
+            next = at
+        }
+        i += 1
+    }
+    if e.wall.step(at) is .Some(done) {
+        let k = e.viewer(done.serial)
+        if k < e.viewers.len() && e.viewers[k].starting {
+            if done.problem != "" { e.viewers[k].failed(done.problem, at) }
+            else { e.viewers[k].begin(e.wall.shape_of(done.serial), e.wall.display(done.serial), at) }
+        }
+        next = at
+    }
+    next = next.min(e.wall.due())
+    // a connection that never asks for anything does not get to linger
+    let k = 0u64
+    while k < e.conns.len() {
+        if e.conns[k].role != .Socket {
+            if at >= e.conns[k].since + 20000.0 { Apple.close(e.conns[k].id) ; let _ = try e.conns.remove(k) ; continue }
+            next = next.min(e.conns[k].since + 20000.0)
+        }
+        k += 1
+    }
+    if e.waiting is .Some(w) {
+        if at >= w.since + 120000.0 { Apple.unask() ; Apple.refuse() } else { next = next.min(w.since + 120000.0) }
+    }
+    if e.scene == "" {
+        if at >= e.menu_at { e.menu_at = at + 1000.0 ; e.show() }
+        next = next.min(e.menu_at)
+    }
+    next
+}
+
+// ---- the menu
+
+priv fn line(mut out: str, depth: u64, number: u64, flags: u64, title: str) { out.push("$depth\t$number\t$flags\t${title.replace("\t", " ").replace("\n", " ")}\n") }
+
+priv fn Engine.show(mut e: Engine) needs { Apple } {
+    let out = ""
+    let blind = Apple.may_look() == 0
+    let watching = false
+    if e.problem != "" { line(mut out, 0, 0, 2, e.problem) }
+    if blind { line(mut out, 0, 3, 0, "Allow screen recording…") }
+    for v in e.viewers {
+        if v.peer == 0 { continue }
+        watching = true
+        let late = if v.delay >= 0.0 { ", ${v.delay.round().to_u64()} ms behind" } else { "" }
+        line(mut out, 0, 0, 8, "${v.hello.name}$late")
+        if v.problem != "" { line(mut out, 1, 0, 2, v.problem) }
+        line(mut out, 1, 0, 2, "${v.size}, ${v.megabits} Mbit/s")
+        let names = ["Left of this screen", "Right of this screen", "Above this screen", "Below this screen"]
+        for k in 0..4u64 { line(mut out, 1, 1000 + v.id * 10 + k, if v.side == Side.nth(k) { 1 } else { 0 }, names[k]) }
+        line(mut out, 1, 0, 4, "")
+        line(mut out, 1, 1000 + v.id * 10 + 5, 0, "Disconnect")
+    }
+    let room = std.bytes.Bytes.zeroed(1024)
+    let n = Apple.addresses(mut room.slice_mut(0, 1024))
+    e.places = (std.text.from_utf8_slice(room.view_of()[0..n]) ?? "").split("\n")
+    line(mut out, 0, 0, 2, if watching { "Add another screen at (click to copy)" } else { "On the other computer, open (click to copy)" })
+    if n == 0 { line(mut out, 0, 0, 2, "This Mac is not on a network") }
+    for i in 0..e.places.len() { if e.places[i] != "" { line(mut out, 0, 100 + i, 0, "https://${e.places[i]}:${e.settings.port}") } }
+    line(mut out, 0, 0, 4, "")
+    line(mut out, 0, 10, if Apple.at_login(2) == 1 { 1 } else { 0 }, "Start at login")
+    line(mut out, 0, 11, if e.settings.plain { 1 } else { 0 }, "Also allow connections without encryption")
+    if e.settings.paired.len() > 0 { line(mut out, 0, 12, 0, "Forget all allowed computers (${e.settings.paired.len()})") }
+    line(mut out, 0, 0, 4, "")
+    line(mut out, 0, 19, 0, "Quit Second Monitor")
+    if out == e.menu { return }
+    Apple.menu(out)
+    e.menu = move out
+}
+
+priv fn Engine.chosen(mut e: Engine, n: u64, at: f64) needs { Apple, Mac, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    e.menu_at = at
+    if n == 1 || n == 2 { e.answer(n == 1, at) }
+    else if n == 3 { Apple.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") }
+    else if n == 10 { let _ = Apple.at_login(1 - Apple.at_login(2)) }
+    else if n == 11 { e.settings.plain = !e.settings.plain ; e.settings.save() ; e.listen() }
+    else if n == 12 { e.forget_all(at) }
+    else if n == 19 { e.stop(at) }
+    else if n >= 1000 {
+        let id = (n - 1000) / 10
+        if n % 10 == 5 { e.disconnect(id, at) ; return }
+        let side = Side.nth(n % 10)
+        let i = e.viewer(id)
+        if i == e.viewers.len() { return }
+        e.viewers[i].side = side
+        for k in 0..e.settings.screens.len() { if e.settings.screens[k].serial == id { e.settings.screens[k].side = side } }
+        e.settings.save()
+        e.wall.move_to(id, side)
+    } else if n >= 100 && n - 100 < e.places.len() { Apple.copy("https://${e.places[n - 100]}:${e.settings.port}") }
+}

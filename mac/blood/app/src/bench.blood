@@ -1,0 +1,102 @@
+/// Measures the engine with drawn pictures instead of a screen. It takes the
+/// same arguments as smbench and prints the same lines, so the same tools and
+/// the same browser judge both:
+///   PORT FOLDER WIDTH HEIGHT HZ SCENE SECONDS [plain] [trace] [pair] [many]
+namespace app
+
+pub struct Bench {
+    folder: str
+    scene: str
+    seconds: f64
+    many: bool
+    pair: bool
+    seen_at: f64 = 0.0
+    warm: bool = false        // the first second is start-up, reported apart
+    first: f64 = 0.0
+    frozen_at: f64 = 0.0
+    done: bool = false
+    said: str
+}
+
+pub fn Bench.new(a: Vec<str>, at: f64) -> Bench needs { Apple } {
+    if a.len() < 7 { return Bench { folder: "", scene: "", seconds: 0.0, many: false, pair: false, said: "" } }
+    let b = Bench { folder: a[1].clone(), scene: a[5].clone(), seconds: std.num.parse_f64(a[6]) ?? 5.0, many: a.contains("many"), pair: a.contains("pair"), said: "" }
+    if b.many { b.seen_at = at }
+    if b.pair { Apple.line_reader() }
+    b
+}
+
+priv fn tell(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+priv fn tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// A line of standard input: answers to a computer that asks.
+pub fn Bench.line(b: Bench, mut e: Engine, word: str, at: f64) needs { Apple, Mac, std.sys.Fs, std.sys.Random } {
+    if word == "quit" || word == "end" { e.stop(at) }
+    else if word == "forget" { e.forget_all(at) }
+    else { e.answer(word == "allow", at) }
+}
+
+pub fn Bench.step(mut b: Bench, mut e: Engine, at: f64) -> f64 needs { Apple, Mac, std.sys.Fs, std.sys.Stdio } {
+    let bad = e.problem.clone()
+    for v in e.viewers { if bad == "" { bad = v.problem.clone() } }
+    if bad != "" && bad != b.said { tell("problem $bad") }
+    b.said = move bad
+    if b.seen_at == 0.0 {
+        for v in e.viewers { if v.peer != 0 { b.seen_at = at } }
+        if b.seen_at == 0.0 { return at + 20.0 }
+    }
+    let since = at - b.seen_at
+    if !b.warm {
+        let head = if b.many { 2000.0 } else { 1000.0 }
+        if since < head { return b.seen_at + head }
+        b.warm = true
+        for i in 0..e.viewers.len() {
+            b.first = quantile(e.viewers[i].history, 1.0, 0.0)
+            e.viewers[i].history.clear()
+        }
+    }
+    if since < b.seconds * 1000.0 { return b.seen_at + b.seconds * 1000.0 }
+    if b.many {
+        if b.done { return FAR }
+        b.done = true
+        for i in 0..e.viewers.len() {
+            let h = e.viewers[i].history.view_of()
+            tell("SCREEN ${i + 1} updates=${h.len()} p50=${quantile(h, 0.5, -1.0).to_i64()} p95=${quantile(h, 0.95, -1.0).to_i64()}")
+        }
+        e.stop(at)
+        return at
+    }
+    if e.viewers.len() == 0 { e.stop(at) ; return at }
+    if b.frozen_at == 0.0 {
+        Apple.draw_stop(e.viewers[0].id)
+        b.frozen_at = at
+        return at + 1.0    // the last one is in by then
+    }
+    if b.done { if at > b.frozen_at + 4000.0 { e.stop(at) } ; return b.frozen_at + 4001.0 }
+    let good = e.viewers[0].settled()
+    if !good && at < b.frozen_at + 5000.0 { return at + 2.0 }
+    b.done = true
+    let late = at - b.frozen_at
+    // the picture as the browser should have it, for comparison
+    let _ = Apple.draw_save(e.viewers[0].id, "${b.folder}/want.bgra")
+    if e.tracing { trace(e.viewers[0], "${b.folder}/trace.json") }
+    let h = e.viewers[0].history.view_of()
+    let t = e.viewers[0].totals
+    tell("RESULT scene=${b.scene} updates=${h.len()} p50=${tenth(quantile(h, 0.5, -1.0))} p95=${tenth(quantile(h, 0.95, -1.0))} p99=${tenth(quantile(h, 0.99, -1.0))} max=${tenth(quantile(h, 1.0, -1.0))} video=${t.video} exact=${t.exact} refine=${t.refine} skipped=${t.skipped} startup-max=${b.first.to_u64()} MB=${tenth(t.bytes.to_f64() / 1000000.0)} settled=$good after=${late.to_u64()}ms")
+    tell("READY")
+    b.frozen_at = at
+    at + 4001.0
+}
+
+priv fn trace(v: Viewer, path: str) needs { Apple, std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"wall\":${Apple.wall().to_f64() / 1000000.0 - now()},\"drawn\":[")
+    for i in 0..v.drawn.len() { out.push_str("${if i > 0 { "," } else { "" }}${v.drawn[i]}") }
+    out.push_str("],\"trips\":[")
+    for i in 0..v.trips.len() {
+        let t = v.trips[i]
+        out.push_str("${if i > 0 { "," } else { "" }}[${t.newest},${t.sent},${t.got},${t.shown},${t.bytes},${if t.refine { "1" } else { "0" }},${if t.video { "1" } else { "0" }}]")
+    }
+    out.push_str("]}")
+    private_file(path, out)
+}

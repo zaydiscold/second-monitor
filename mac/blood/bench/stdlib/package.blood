@@ -1,0 +1,5 @@
+Package {
+    name: "stdbench"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["bench_new", "bench_drop", "bench_pack"] }
+}

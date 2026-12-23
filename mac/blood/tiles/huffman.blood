@@ -1,0 +1,162 @@
+namespace tiles
+
+// Exact buckets for small weights. Insertion sort the remaining suffix.
+@overflow(wrap)
+priv fn order_leaves(mut items: [u32]) {
+    let offsets = [0u64; 32]
+    let tmp = [0u32; 288]
+    for i in 0..items.len() {
+        let v = items[i]
+        tmp[i] = v
+        let f = (v >> 9).to_u64()
+        offsets[if f < 31 { f } else { 31u64 }] += 1
+    }
+    let at = 0u64
+    for i in 0..32u64 {
+        let count = offsets[i]
+        offsets[i] = at
+        at += count
+    }
+    let high = offsets[31]
+    for i in 0..items.len() {
+        let v = tmp[i]
+        let f = (v >> 9).to_u64()
+        let k = if f < 31 { f } else { 31u64 }
+        items[offsets[k]] = v
+        offsets[k] += 1
+    }
+    for i in high + 1..items.len() {
+        let v = items[i]
+        let j = i
+        while j > high && items[j - 1] > v {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = v
+    }
+}
+
+// Merge two queues of leaves and parents, both in order of increasing weight.
+// If a tree is too deep, halve weights (round up) until it fits.
+@overflow(wrap)
+priv fn tree(freq: [u32], mut lens: [u8], limit: u8) -> u64 {
+    let items = [0u32; 288]
+    let used = 0u64
+    let end = 0u64
+    for i in 0..freq.len() {
+        if freq[i] != 0 {
+            items[used] = (freq[i] << 9) | i.to_u32()
+            used += 1
+            end = i + 1
+        }
+    }
+    if used < 2 {
+        lens[(items[0] & 511).to_u64()] = 1
+        return if used == 0 { 1u64 } else { end }
+    }
+    order_leaves(mut items[..used])
+    let parent = [0u32; 576]
+    let nodes = [0u32; 288]
+    loop {
+        let a = 0u64
+        let b = 0u64
+        for i in 0..used - 1 {
+            let weight = 0u32
+            for j in 0..2u64 {
+                if a < used && (b == i || (items[a] >> 9) <= nodes[b]) {
+                    weight += items[a] >> 9
+                    parent[a] = (used + i).to_u32()
+                    a += 1
+                } else {
+                    weight += nodes[b]
+                    parent[used + b] = (used + i).to_u32()
+                    b += 1
+                }
+            }
+            nodes[i] = weight
+        }
+        let k = 2 * used - 2
+        parent[k] = 0
+        while k > 0 {
+            k -= 1
+            parent[k] = parent[parent[k].to_u64()] + 1
+        }
+        if parent[0] <= limit.to_u32() { break }
+        for i in 0..used {
+            items[i] = (((items[i] + 512) >> 10) << 9) | (items[i] & 511)
+        }
+    }
+    for i in 0..used {
+        lens[(items[i] & 511).to_u64()] = parent[i].to_u8()
+    }
+    end
+}
+
+// Width in the low byte, followed by the code in wire order.
+@overflow(wrap)
+priv fn canonical(lens: [u8], mut table: [u32]) {
+    let counts = [0u32; 16]
+    for width in lens { counts[width.to_u64()] += 1 }
+    let next = 0u32
+    for i in 1..16u64 {
+        let count = counts[i]
+        counts[i] = next
+        next = (next + count) << 1
+    }
+    for i in 0..lens.len() {
+        let width = lens[i].to_u64()
+        if width != 0 {
+            let bits = counts[width].reverse_bits() >> (32 - width.to_u32())
+            table[i] = (bits << 8) | width.to_u32()
+            counts[width] += 1
+        }
+    }
+}
+
+priv struct Runs {
+    words: [u32; 320]
+    freq: [u32; 19]
+    n: u64
+}
+
+@overflow(wrap)
+priv fn add_run(mut runs: Runs, sym: u64, extra: u64, width: u64) {
+    runs.words[runs.n] = (sym | (width << 8) | (extra << 16)).to_u32()
+    runs.freq[sym] += 1
+    runs.n += 1
+}
+
+@overflow(wrap)
+priv fn describe(mut runs: Runs, lens: [u8]) {
+    let i = 0u64
+    while i < lens.len() {
+        let sym = lens[i].to_u64()
+        let start = i
+        i += 1
+        while i < lens.len() && lens[i].to_u64() == sym { i += 1 }
+        let n = i - start
+        if sym == 0 {
+            while n >= 11 {
+                let count = if n > 138 { 138u64 } else { n }
+                add_run(mut runs, 18, count - 11, 7)
+                n -= count
+            }
+            if n >= 3 {
+                add_run(mut runs, 17, n - 3, 3)
+                n = 0
+            }
+        } else {
+            add_run(mut runs, sym, 0, 0)
+            n -= 1
+            while n >= 3 {
+                let count = if n > 6 { 6u64 } else { n }
+                add_run(mut runs, 16, count - 3, 2)
+                n -= count
+            }
+        }
+        while n > 0 {
+            add_run(mut runs, sym, 0, 0)
+            n -= 1
+        }
+    }
+}

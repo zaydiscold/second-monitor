@@ -1,0 +1,20 @@
+/// Second Monitor, written in Blood. `apple/` is the thin layer that only
+/// Apple's own compiler can speak to; everything that decides is in `src/`.
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    deps: [
+        Dep { name: "tiles", source: .Path { path: "../tiles" }, allow_ffi: true },
+        Dep { name: "codec", source: .Path { path: "../codec/core" } },
+    ]
+    ffi: Ffi {
+        symbols: ["ap_*", "sm_engine", "sm_bench", "sm_tile", "sm_code", "CG*", "objc_*", "sel_*"]
+        macos: Link {
+            c_sources: ["apple/apple.m", "apple/menu.m", "bench/pattern.m"]
+            include_dirs: ["apple"]
+            c_flags: ["-fobjc-arc", "-O2"]
+            frameworks: ["AppKit", "Accelerate", "CoreGraphics", "CoreMedia", "CoreVideo", "ImageIO", "Network", "ScreenCaptureKit", "Security", "ServiceManagement", "UniformTypeIdentifiers", "VideoToolbox"]
+        }
+    }
+}

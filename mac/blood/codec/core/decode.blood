@@ -1,0 +1,109 @@
+namespace codec
+
+pub struct Decoder { s: Screen, ready: bool }
+
+pub fn new_decoder(w: u64, h: u64) -> Option<Decoder> {
+    if w == 0 || h == 0 || w > MOST || h > MOST { return .None }
+    .Some(Decoder { s: new_screen(w, h), ready: false })
+}
+
+
+// Moves old content to where the message says it is now, in place: one movement
+// after the other, rows and runs in the order that never reads what it wrote.
+@overflow(wrap)
+priv fn bring(mut pic: [u32], s: Screen) {
+    let from = [0u16; 512]
+    let till = [0u16; 512]
+    let step = s.wide + 1
+    let line = s.across + 1
+    for k in 1..s.count {
+        let m = s.moves[k & 7]
+        let shift = m.dy * s.row.to_i64() + m.dx
+        let down = m.dy >= 0
+        let right = m.dy != 0 || m.dx > 0
+        for i in 0..s.high {
+            let by = if down { i } else { s.high - 1 - i }
+            let base = (by + 1) * step + 1
+            let sq = (by / 8 + 1) * line + 1
+            let n = 0u64
+            let open = false
+            for sx in 0..s.across {
+                if s.squares[sq + sx] == 0 { open = false; continue }
+                let x1 = if sx * 8 + 8 < s.wide { sx * 8 + 8 } else { s.wide }
+                for bx in sx * 8..x1 {
+                    if s.places[base + bx].to_u64() != k { open = false; continue }
+                    if !open { from[n & 511] = bx.to_u16(); n += 1; open = true }
+                    till[(n - 1) & 511] = (bx + 1).to_u16()
+                }
+            }
+            if n == 0 { continue }
+            let y1 = if by * 8 + 8 < s.h { by * 8 + 8 } else { s.h }
+            for j in by * 8..y1 {
+                let y = if down { j } else { by * 8 + y1 - 1 - j }
+                for q in 0..n {
+                    let g = if right { q } else { n - 1 - q }
+                    let a = from[g & 511].to_u64() * 8
+                    let z = till[g & 511].to_u64() * 8
+                    if z > s.w { z = s.w }
+                    let at = (y + 1) * s.row + 2 + a
+                    std.slice.copy_within(mut pic, at, (at.to_i64() + shift).to_u64(), z - a)
+                }
+            }
+        }
+    }
+}
+
+/// Applies one message to the picture, which the caller keeps between messages:
+/// `w + 3` pixels to a row, `h + 1` rows, pixel (x, y) at `(y + 1) * (w + 3) + 2 + x`.
+/// Returns how many rectangles to draw (x, y, width, height of each in `rects`), or -1
+/// if the message was damaged: the picture is then worthless and nothing more is taken
+/// until the first message of a fresh encoder. The message itself is left alone.
+@overflow(wrap)
+pub fn decode(mut d: Decoder, mut message: [u8], mut pic: [u32], mut rects: [u32]) -> i32 {
+    if pic.len() != room(d.s) || rects.len() < d.s.across * d.s.down * 4 { return -1 }
+    let c = Coder {}
+    start(mut c, message)
+    let odds = AFRESH
+    if bit(mut c, mut message, mut odds, false, false) {
+        if plain(mut c, mut message, 0, 1, false) == 1 {
+            std.slice.fill(mut pic, BLACK)
+            d.ready = true
+        }
+        forget(mut d.s)
+    }
+    if !d.ready { return -1 }
+    d.ready = false
+    std.slice.fill(mut d.s.squares, 0)
+    std.slice.fill(mut d.s.kinds, 0)
+    std.slice.fill(mut d.s.places, 0)
+    map(mut c, mut message, mut d.s, false)
+    if c.bad || c.pos + c.back > c.end + 3 { return -1 }
+    bring(mut pic, d.s)
+    rows(mut c, mut message, mut d.s, mut pic, [0u32; 1], c.end + 3, false)
+    if c.bad || !met(c) { return -1 }
+    d.ready = true
+    draw(d.s, mut rects)
+}
+
+// Listed squares side by side become one rectangle.
+@overflow(wrap)
+priv fn draw(s: Screen, mut rects: [u32]) -> i32 {
+    let n = 0u64
+    for sy in 0..s.down {
+        let at = (sy + 1) * (s.across + 1) + 1
+        let sx = 0u64
+        while sx < s.across {
+            if s.squares[at + sx] == 0 { sx += 1; continue }
+            let a = sx
+            while sx < s.across && s.squares[at + sx] != 0 { sx += 1 }
+            let r = if sx * 64 < s.w { sx * 64 } else { s.w }
+            let b = if sy * 64 + 64 < s.h { sy * 64 + 64 } else { s.h }
+            rects[n * 4] = (a * 64).to_u32()
+            rects[n * 4 + 1] = (sy * 64).to_u32()
+            rects[n * 4 + 2] = (r - a * 64).to_u32()
+            rects[n * 4 + 3] = (b - sy * 64).to_u32()
+            n += 1
+        }
+    }
+    n.to_i32()
+}

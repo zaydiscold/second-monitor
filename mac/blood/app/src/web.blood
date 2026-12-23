@@ -1,0 +1,114 @@
+/// HTTP and WebSocket: just what one page and its connection need.
+namespace app
+
+pub struct Request { path: str, host: str, origin: str, upgrade: str, key: str }
+
+/// Where a request ends (after the blank line), if all of it is here.
+pub fn head_end(d: [u8]) -> Option<u64> {
+    let at = std.bytes.find(d, 0, d.len(), b"\r\n\r\n")
+    if at + 4 > d.len() { .None } else { .Some(at + 4) }
+}
+
+/// Ok, or the answer to give instead.
+pub fn parse_request(d: [u8]) -> Result<Request, str> {
+    let text = try { std.text.from_utf8_slice(d)? } catch { std.Malformed { .. } => "" }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .Err("400 Bad Request") }
+    if first[0] != "GET" { return .Err("405 Method Not Allowed") }
+    let parts = first[1].split("?")
+    let r = Request { path: parts[0].clone(), host: "", origin: "", upgrade: "", key: "" }
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        let colon = lines[i].find(":") ?? 0
+        if colon == 0 { return .Err("400 Bad Request") }
+        let name = lower(lines[i][0..colon])
+        let value = lines[i][colon + 1..].trim().clone()
+        if name == "host" { r.host = value }
+        else if name == "origin" { r.origin = value }
+        else if name == "upgrade" { r.upgrade = lower(value) }
+        else if name == "sec-websocket-key" { r.key = value }
+    }
+    .Ok(r)
+}
+
+priv fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() { std.text.push_char(mut out, if c >= 'A' && c <= 'Z' { std.text.Char(c + 32) } else { c }) }
+    out
+}
+
+/// The answer that turns a connection into a WebSocket.
+pub fn accept_key(key: str) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(key)
+    h.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    std.enc.base64_str(h.finish(), .Standard)
+}
+
+/// `name:port` made of letters, digits, dots and dashes: safe to send somebody back to.
+pub fn plain_host(h: str) -> bool {
+    let colon = h.find(":") ?? 0
+    let digits = h.len() - colon
+    if colon == 0 || digits < 2 || digits > 6 { return false }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let name = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-'
+        if i == colon { continue }
+        if !(digit || (i < colon && name)) { return false }
+    }
+    true
+}
+
+pub fn reply_head(status: str, kind: str, size: u64, extra: str) -> str {
+    "HTTP/1.1 $status\r\n${extra}Content-Type: $kind\r\nContent-Length: $size\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self'\r\nConnection: close\r\n\r\n"
+}
+
+/// The start of a WebSocket message of `n` bytes.
+pub fn frame_head(mut out: std.bytes.Bytes, opcode: u8, n: u64) {
+    out.push_byte(0x80 | opcode)
+    if n < 126 { out.push_byte(n.to_u8()) }
+    else if n < 65536 { out.push_byte(126) ; out.push_u16_be(n.to_u16()) }
+    else { out.push_byte(127) ; out.push_u64_be(n) }
+}
+
+pub enum Parsed { More, Bad, Frame { opcode: u8, final: bool, size: u64, body: Vec<u8> } }
+
+/// The first frame in `d`; `size` is how much of `d` it took. Browsers must
+/// mask, and only ever send short messages.
+pub fn next_frame(d: [u8]) -> Parsed {
+    if d.len() < 2 { return .More }
+    if d[0] & 0x70 != 0 || d[1] & 0x80 == 0 { return .Bad }
+    let n = (d[1] & 0x7F).to_u64()
+    let at = 2u64
+    if n == 127 { return .Bad }
+    if n == 126 {
+        if d.len() < 4 { return .More }
+        n = std.bytes.load_u16_be(d, 2).to_u64()
+        at = 4
+    }
+    if d.len() < at + 4 + n { return .More }
+    let body: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { body.push(d[at + 4 + i] ^ d[at + (i & 3)]) }
+    .Frame { opcode: d[0] & 15, final: d[0] & 0x80 != 0, size: at + 4 + n, body: move body }
+}
+
+/// Private, link-local, shared (Tailscale) and loopback addresses only.
+pub fn nearby(a: [u8]) -> bool {
+    if a.len() == 4 {
+        return a[0] == 10 || a[0] == 127 || (a[0] == 192 && a[1] == 168) || (a[0] == 169 && a[1] == 254)
+            || (a[0] == 172 && a[1] >= 16 && a[1] <= 31) || (a[0] == 100 && a[1] >= 64 && a[1] <= 127)
+    }
+    if a.len() != 16 { return false }
+    let zeros = 0u64
+    while zeros < 15 && a[zeros] == 0 { zeros += 1 }
+    if zeros == 10 && a[10] == 255 && a[11] == 255 { return nearby(a[12..16]) }
+    (zeros == 15 && a[15] == 1) || (a[0] == 0xFE && a[1] & 0xC0 == 0x80) || a[0] & 0xFE == 0xFC
+}
+
+pub fn address_text(a: [u8]) -> str {
+    let v4: [u8] = if a.len() == 16 { a[12..16] } else { a }
+    if a.len() == 16 && !(a[0] == 0 && a[10] == 255) { return "a local IPv6 address" }
+    "${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}"
+}

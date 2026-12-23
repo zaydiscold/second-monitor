@@ -1,0 +1,765 @@
+/// One extra screen and the browser that shows it: reads the screen, sends
+/// what changes, and adapts to that computer.
+///
+/// Nothing in here waits. Events change the state, and `step` then does
+/// whatever has become possible and says when it wants to be called again.
+namespace app
+
+priv const STILL: f64 = 120.0        // ms without change before video is replaced by exact pixels
+/// How long the video hardware may take before the processor takes over, in
+/// ms. Changing over costs about as much, so sooner would be no gain.
+priv const PATIENCE: f64 = 300.0
+priv const FIRST_DETAIL: u64 = 34    // of a first picture on a slow or unknown connection: about half the size
+/// Wi-Fi radios doze after a short silence, and the next change then waits
+/// for them to wake. A few bytes this often keep them up. (ms)
+priv const BEAT: f64 = 50.0
+/// The page has this much room for one message of our codec.
+priv const CODED: u64 = 1000000
+priv const CATCH: f64 = 250.0
+
+/// What the browser says about itself.
+@derive(Eq)
+pub struct Hello { w: u64, h: u64, display: str, dpr: f64, hz: u64, video: bool, own: bool, name: str }
+pub fn Hello.none() -> Hello { Hello { w: 0, h: 0, display: "", dpr: 1.0, hz: 60, video: false, own: false, name: "" } }
+
+@derive(Copy)
+priv struct Sent { id: u32, at: f64, drawn: f64, newest: f64, bytes: u64, refine: bool, alone: bool, video: bool }
+
+/// One message's way, for the benchmark. `newest` is the latest picture in
+/// it; `got` and `shown` are by the browser's clock.
+@derive(Copy)
+pub struct Trip { newest: f64, sent: f64, got: f64, shown: f64, bytes: u64, refine: bool, video: bool }
+
+@derive(Copy)
+pub struct Totals { bytes: u64, video: u64, exact: u64, refine: u64, skipped: u64 }
+
+/// What a picture given to the encoder is for.
+@derive(Copy, Eq)
+priv enum Aim { Wake, Show, Hardware, Nudge }
+
+pub struct Viewer {
+    id: u64              // also the serial number of its screen
+    key: str
+    side: Side
+    peer: u64 = 0        // its connection, 0 for none
+    gone_at: f64 = 0.0   // when to take the screen away, once nobody watches
+    hello: Hello
+    scale: Option<f64>   // chosen on the other side, for its display
+    /// Where the picture comes from: the name of a drawn scene, or "" for a screen.
+    scene: str
+
+    // for the menu
+    size: str
+    problem: str
+    needs_permission: bool = false
+    fps: u64 = 0
+    delay: f64 = -1.0
+    megabits: f64 = 0.0
+
+    // for the engine to do
+    lost: bool = false
+    want: Option<Shape>
+
+    // the picture
+    shape: Shape
+    running: bool = false     // a picture has begun
+    starting: bool = false    // waiting for the screen
+    run: u64 = 0              // grows whenever the picture starts over
+    grid: Grid
+    latest: u64 = 0           // a frame we hold on to
+    latest_at: f64 = 0.0
+    dirty: Vec<bool>
+    lossy: Vec<bool>
+    changed: Vec<f64>
+    dirty_since: f64 = 0.0
+    fresh: bool = true        // nothing real has been sent yet
+    need_key: bool = true
+    big_tiles: u64 = 0        // pictures for which exact pixels are not worth trying
+    film_until: f64 = 0.0     // the same for our own codec, as a time
+    film_for: f64 = 200.0     // longer the longer it goes on
+    refine_at: f64 = 0.0
+    refining: bool = false
+    started_at: f64 = 0.0
+    nudges: u64 = 0
+    not_before: f64 = 0.0
+    retry_at: f64 = 0.0
+
+    // our own codec, for exact pixels
+    coder: u64 = 0            // a boxed codec.Encoder, 0 when the page cannot
+    recode: bool = true       // the page's picture is not ours: start from nothing
+    coded: std.bytes.Bytes    // room for one message
+    few: u64 = 1000000        // squares that went into the last piece of a refinement
+    catch_at: f64 = 0.0       // from when on one large message may bring the page's picture up to date
+    catch_for: f64 = CATCH    // and how long after that until the next
+
+    // the encoder
+    encoder: u64 = 0
+    software: bool = false
+    encoding: bool = false
+    turn: u64 = 0             // grows with every picture given to an encoder
+    asked_at: f64 = 0.0
+    aim: Aim = .Wake
+    marked: Vec<bool>         // what it shows
+    marked_since: f64 = 0.0
+    marked_newest: f64 = 0.0
+    marked_key: bool = false
+    busy_until: f64 = -1000000000.0   // the video hardware is left alone until then
+    busy_for: f64 = 15000.0
+    detail: u64 = 0
+
+    // the connection
+    flight: Vec<Sent>
+    next_id: u32 = 1
+    heard: f64 = 0.0
+    link: Link
+    bitrate: u64 = 20000000
+    rated: bool = false
+    last_shown: f64 = 0.0     // when they finished a picture, by our clock
+    congested: u64 = 0
+    troubled_since: f64 = 0.0 // when the first of those was sent
+    rougher: u64 = 0          // steps of detail given up for a connection in trouble
+    rate_changed: f64 = 0.0
+    beat_at: f64 = 0.0
+    second_at: f64 = 0.0
+
+    // the pointer
+    pointer_at: f64 = 0.0
+    pointer: u64 = 0
+    pointer_in: bool = false
+    pointer_moved: f64 = 0.0
+    pointer_seed: u64 = 0
+
+    // statistics
+    delays: Vec<f64>
+    bytes: u64 = 0
+    frames: u64 = 0
+    videos: u64 = 0
+    history: Vec<f64>
+    totals: Totals
+    tracing: bool = false
+    trips: Vec<Trip>
+    drawn: Vec<f64>
+}
+
+pub fn Viewer.new(id: u64, key: str, side: Side, scene: str) -> Viewer {
+    Viewer { id, key: key.clone(), side, hello: Hello.none(), scale: .None, scene: scene.clone(), size: "", problem: "", want: .None,
+        shape: NO_SHAPE, grid: Grid.new(64, 64), dirty: [], lossy: [], changed: [], marked: [], coded: std.bytes.Bytes.new(), flight: [], link: Link.new(),
+        delays: [], history: [], totals: Totals { bytes: 0, video: 0, exact: 0, refine: 0, skipped: 0 }, trips: [], drawn: [] }
+}
+
+// ---- talking
+
+/// A text message.
+pub fn say(to: u64, text: str) needs { Apple } {
+    let head = std.bytes.Bytes.with_capacity(10)
+    frame_head(mut head, 1, text.len())
+    Apple.send(to, head, text, 0)
+}
+priv fn num(x: f64) -> str { if x.is_finite() { "$x" } else { "0" } }
+
+// ---- who is watching
+
+pub fn Viewer.attach(mut v: Viewer, peer: u64, move h: Hello, at: f64) needs { Apple } {
+    v.peer = peer
+    v.hello = move h
+    v.heard = at
+    v.link = Link.new()
+    v.bitrate = 20000000
+    v.rated = false
+    v.rougher = 0
+    v.lost = false
+    v.beat_at = at
+    v.second_at = at + 1000.0
+    v.start_picture(at)
+}
+
+/// The browser is gone. The screen stays until the engine takes it away, or
+/// every window on it would jump to the main screen and back.
+pub fn Viewer.detach(mut v: Viewer) needs { Apple } {
+    v.peer = 0
+    v.end_picture()
+    v.problem = ""
+    v.needs_permission = false
+}
+
+pub fn Viewer.wanted(v: Viewer) -> Shape { Shape.new(v.hello.w, v.hello.h, v.scale ?? v.hello.dpr, v.hello.hz) }
+
+pub fn Viewer.start_picture(mut v: Viewer, at: f64) needs { Apple } {
+    if v.peer == 0 { return }
+    v.end_picture()
+    v.retry_at = 0.0
+    if v.scene == "" && Apple.may_look() == 0 {
+        v.needs_permission = true
+        say(v.peer, "{\"t\":\"permission\"}")
+        return
+    }
+    v.needs_permission = false
+    let want = v.wanted()
+    if want != v.shape { say(v.peer, "{\"t\":\"starting\"}") }
+    if v.scene != "" { v.begin(want, 0, at) ; return }
+    v.starting = true
+    v.want = .Some(want)
+}
+
+/// The screen is there, in this shape.
+pub fn Viewer.begin(mut v: Viewer, s: Shape, display: u32, at: f64) needs { Apple } {
+    v.starting = false
+    v.shape = s
+    v.running = true
+    v.grid = Grid.new(s.w, s.h)
+    let n = v.grid.count()
+    v.dirty = Vec.filled(n, false)
+    v.lossy = Vec.filled(n, false)
+    v.marked = Vec.filled(n, false)
+    v.changed = Vec.filled(n, 0.0)
+    v.need_key = true
+    v.fresh = true
+    v.refining = false
+    v.flight.clear()
+    v.started_at = at
+    v.not_before = 0.0
+    v.pointer_in = false
+    v.pointer_seed = 0
+    say(v.peer, "{\"t\":\"screen\",\"w\":${s.w},\"h\":${s.h},\"tile\":$TILE,\"scale\":${s.scale},\"pw\":${s.pw},\"ph\":${s.ph},\"hz\":${s.hz}}")
+    if v.hello.own && codec.new_encoder(s.w, s.h) is .Some(c) {
+        v.coder = std.hot.box_new(move c)
+        v.coded.resize(CODED, 0)
+        v.recode = true
+        v.few = 1000000
+        v.catch_at = 0.0
+        v.catch_for = CATCH
+        v.film_until = 0.0
+        v.film_for = 200.0
+    }
+    v.size = "${s.pw} × ${s.ph}"
+    v.problem = ""
+    if v.scene == "" { Apple.look(v.id, v.run, display, s.w, s.h) }
+    else { Apple.draw(v.id, v.run, v.scene, s.w, s.h, s.hz) }
+    if v.hello.video { v.make_encoder(at < v.busy_until) }   // without one it is JPEG, as for old browsers
+    // Decoders take a while over their first picture. An empty one, a few KB
+    // that the page does not show, has them ready when the real one arrives.
+    if v.encoder != 0 {
+        let empty = Apple.frame_blank(s.w, s.h)
+        if empty != 0 {
+            v.encode(empty, .Wake, true, 40, at)
+            Apple.frame_free(empty)
+        }
+    }
+}
+
+priv fn Viewer.end_picture(mut v: Viewer) needs { Apple } {
+    v.run += 1
+    if v.running { if v.scene == "" { Apple.blink(v.id) } else { Apple.draw_stop(v.id) } }
+    v.running = false
+    v.starting = false
+    v.want = .None
+    if v.encoder != 0 { Apple.encoder_free(v.encoder) }
+    v.encoder = 0
+    if v.coder != 0 { std.hot.box_drop<codec.Encoder>(v.coder) }
+    v.coder = 0
+    v.encoding = false
+    v.turn += 1
+    if v.latest != 0 { Apple.frame_free(v.latest) }
+    v.latest = 0
+}
+
+pub fn Viewer.failed(mut v: Viewer, why: str, at: f64) needs { Apple } {
+    v.problem = why.clone()
+    if v.peer != 0 { say(v.peer, "{\"t\":\"problem\",\"text\":${std.json.encode(why)}}") }
+    v.end_picture()
+    v.shape = NO_SHAPE
+    v.retry_at = at + 2000.0
+}
+
+// ---- the encoder
+
+priv fn Viewer.make_encoder(mut v: Viewer, software: bool) needs { Apple } {
+    let s = v.shape
+    v.encoder = Apple.encoder(s.w, s.h, s.hz, v.bitrate, if software { 1 } else { 0 })
+    v.software = software
+    v.detail = 0
+    v.set_detail()
+}
+
+priv fn Viewer.set_detail(mut v: Viewer) needs { Apple } {
+    let new = match v.link.detail() {
+        .Some(d) => std.num.min(39, d + 3 * v.rougher),
+        .None => if v.rougher > 0 { 24 + 3 * v.rougher } else { 1 },
+    }
+    if new == v.detail || v.encoder == 0 { return }
+    v.detail = new
+    Apple.encoder_detail(v.encoder, new)
+}
+
+/// One picture at a time; the answer comes to `encoded`.
+priv fn Viewer.encode(mut v: Viewer, frame: u64, aim: Aim, key: bool, quantiser: u64, at: f64) needs { Apple } {
+    v.turn += 1
+    v.encoding = true
+    v.aim = aim
+    v.marked_key = key
+    v.asked_at = at
+    Apple.encode(v.encoder, v.id, v.turn, frame, if key { 1 } else { 0 }, quantiser)
+}
+
+priv fn Viewer.unmark(mut v: Viewer) {
+    if v.aim != .Show { return }
+    for i in 0..v.marked.len() { if v.marked[i] { v.dirty[i] = true } }
+    v.dirty_since = v.marked_since
+}
+
+/// The hardware does not answer: all programs share it. Do without for a while.
+priv fn Viewer.give_up_hardware(mut v: Viewer, at: f64) needs { Apple } {
+    let old = v.encoder
+    v.make_encoder(true)
+    if at - v.busy_until > 120000.0 { v.busy_for = 15000.0 }   // the last time is long ago
+    let line = "screen ${v.id}: the video hardware is busy, using the processor for ${(v.busy_for / 1000.0).to_u64()} s"
+    Apple.log(line)
+    v.busy_until = at + v.busy_for
+    v.busy_for = (v.busy_for * 2.0).min(600000.0)
+    v.turn += 1
+    v.encoding = false
+    Apple.encoder_free(old)
+    v.need_key = true
+    v.unmark()
+}
+
+/// Back to the hardware in a quiet moment. The picture is all there, so the
+/// page has nothing to show for this one.
+priv fn Viewer.try_hardware(mut v: Viewer, at: f64) needs { Apple } {
+    if v.latest == 0 || v.encoder == 0 || !v.software || at < v.busy_until || v.encoding || v.flight.len() > 0 || any(v.dirty) || any(v.lossy) { return }
+    let old = v.encoder
+    v.make_encoder(false)
+    Apple.encoder_free(old)
+    v.encode(v.latest, .Hardware, true, if v.link.detail().is_some() { FIRST_DETAIL } else { 0 }, at)
+}
+
+/// An answer from the encoder. `how`: 0 for a skipped picture, 1, 2 for a key
+/// frame, or 3 when there is no such encoder. `best`: it is the first choice.
+pub fn Viewer.encoded(mut v: Viewer, turn: u64, how: u64, best: bool, data: [u8], at: f64) needs { Apple } {
+    if turn != v.turn || !v.encoding { return }
+    v.encoding = false
+    if how == 3 {   // from now on it is JPEG, as for old browsers
+        Apple.encoder_free(v.encoder)
+        v.encoder = 0
+        v.unmark()
+        return
+    }
+    let video: Option<Video> = if how == 0 { .None } else { annex_b(data, how == 2, best) }
+    let .Some(out) = video else {
+        if v.aim == .Show || v.aim == .Hardware { if v.marked_key { v.need_key = true } }
+        v.unmark()   // it stays to be sent
+        v.not_before = at + 4.0
+        return
+    }
+    if out.codec != "" { say(v.peer, "{\"t\":\"codec\",\"codec\":\"${out.codec}\"}") }
+    let id = v.take_id()
+    if v.aim != .Show {
+        if v.aim == .Wake { v.need_key = false }
+        Apple.send(v.peer, video_head(id, how == 2, [], out.data.len()), out.data, 0)
+        return
+    }
+    v.fresh = false
+    for i in 0..v.marked.len() { if v.marked[i] { v.lossy[i] = true } }
+    let head = video_head(id, how == 2, v.grid.rects(v.marked, 1000, 1000), out.data.len())
+    v.totals.video += 1
+    v.videos += 1
+    v.note_sent(id, head.len() + out.data.len(), v.marked_since, v.marked_newest, false, true, at)
+    Apple.send(v.peer, head, out.data, 0)
+}
+
+// ---- the picture
+
+/// A picture of the screen. Rectangles are corner to corner, four i32 each.
+pub fn Viewer.took(mut v: Viewer, e: Event, rects: [u8]) needs { Apple } {
+    if e.a != v.run || !v.running || e.c != (v.grid.width << 32 | v.grid.height) { Apple.frame_free(e.frame) ; return }
+    let clean = !any(v.dirty)
+    let hit: Vec<u64> = []
+    if v.latest == 0 || e.b == 0 { for i in 0..v.grid.count() { hit.push(i) } }
+    else {
+        for k in 0..rects.len() / 16 {
+            let at = k * 16
+            v.grid.touched(corner(rects, at), corner(rects, at + 4), corner(rects, at + 8), corner(rects, at + 12), mut hit)
+        }
+    }
+    if v.latest != 0 { Apple.frame_free(v.latest) }
+    v.latest = e.frame
+    v.latest_at = e.at
+    if v.tracing { v.drawn.push(e.at) }
+    if hit.len() == 0 { return }
+    for i in hit { v.dirty[i] = true ; v.changed[i] = e.at }
+    v.nudges = 0
+    if clean { v.dirty_since = e.at } else { v.totals.skipped += 1 }
+}
+priv fn corner(d: [u8], at: u64) -> i64 {
+    let u = std.bytes.load_u32_le(d, at).to_i64()
+    if u >= 0x80000000 { u - 0x100000000 } else { u }
+}
+
+pub fn Viewer.mark_all(mut v: Viewer, at: f64) {
+    if v.latest == 0 { return }
+    fill(mut v.dirty, true)
+    v.dirty_since = at
+}
+
+/// Bytes sent and not answered.
+priv fn Viewer.on_their_way(v: Viewer) -> u64 {
+    let n = 0u64
+    for s in v.flight { n += s.bytes }
+    n
+}
+/// Whether another picture would only wait behind those on their way.
+priv fn Viewer.full(v: Viewer) -> bool { v.flight.len() >= v.link.room(v.shape.gap()) || v.on_their_way() > v.link.load(25.0) }
+
+priv fn Viewer.take_id(mut v: Viewer) -> u32 {
+    let id = v.next_id
+    v.next_id = if id == 0xFFFFFFFF { 1 } else { id + 1 }
+    id
+}
+priv fn Viewer.note_sent(mut v: Viewer, id: u32, bytes: u64, since: f64, newest: f64, refine: bool, video: bool, at: f64) {
+    v.flight.push(Sent { id, at, drawn: since, newest, bytes, refine, alone: v.flight.len() == 0, video })
+    v.bytes += bytes
+    v.totals.bytes += bytes
+}
+
+/// Packs rectangles of the latest picture, after those packed before. Adds
+/// their sizes. 0 when it cannot.
+priv fn Viewer.pack(v: Viewer, rects: [Rect], photo: bool, mut sizes: std.bytes.Bytes) -> u64 needs { Apple } {
+    let list = std.bytes.Bytes.with_capacity(rects.len() * 8)
+    for r in rects { push_rect(mut list, r) }
+    let at = sizes.len()
+    sizes.resize(at + rects.len() * 4, 0)
+    Apple.pack(v.latest, list, if photo { 1 } else { 0 }, mut sizes.slice_mut(at, at + rects.len() * 4))
+}
+
+priv fn Viewer.send_tiles(mut v: Viewer, rects: [Rect], sizes: [u8], total: u64, photo: bool, refine: bool, since: f64, at: f64) needs { Apple } {
+    let id = v.take_id()
+    let head = tiles_head(id, refine, photo, rects, sizes, total)
+    v.note_sent(id, head.len() + total, since, v.latest_at, refine, false, at)
+    Apple.send_packed(v.peer, head)
+}
+
+/// Sends rectangles of the latest picture with our codec, if that takes no
+/// more than `limit` bytes. Both ends keep the picture, so a scrolled page is
+/// a movement and a few new lines. Returns the bytes, 0 when it did not.
+priv fn Viewer.send_coded(mut v: Viewer, rects: [Rect], limit: u64, refine: bool, since: f64, at: f64) -> u64 needs { Apple } {
+    if v.coder == 0 { return 0 }
+    if v.recode {
+        // an empty picture first: tiny, and from then on squares can come in any order
+        let e = std.hot.box_take<codec.Encoder>(v.coder)
+        codec.reset(mut e)
+        std.hot.box_put(v.coder, move e)
+        let empty = Apple.frame_blank(v.shape.w, v.shape.h)
+        if empty == 0 { return 0 }
+        let all: [u32; 4] = [0, 0, v.shape.w.to_u32(), v.shape.h.to_u32()]
+        let n = Apple.code(empty, v.coder, all, CODED, mut v.coded.slice_mut(0, CODED))
+        Apple.frame_free(empty)
+        if n == 0 { return 0 }
+        let id = v.take_id()
+        Apple.send(v.peer, coded_head(id, false, true, n), v.coded.view_of()[0..n], 0)
+        v.recode = false
+    }
+    let list: Vec<u32> = Vec.with_capacity<u32>(rects.len() * 4)
+    for r in rects { list.push(r.x.to_u32()) ; list.push(r.y.to_u32()) ; list.push(r.w.to_u32()) ; list.push(r.h.to_u32()) }
+    let most = std.num.min(limit, CODED)
+    let n = Apple.code(v.latest, v.coder, list, most, mut v.coded.slice_mut(0, most))
+    if n == 0 { return 0 }
+    let id = v.take_id()
+    let head = coded_head(id, refine, false, n)
+    v.note_sent(id, head.len() + n, since, v.latest_at, refine, false, at)
+    Apple.send(v.peer, head, v.coded.view_of()[0..n], 0)
+    n
+}
+
+/// Sends what changed, if there is room. Returns when to come back for it.
+priv fn Viewer.pump(mut v: Viewer, at: f64) -> f64 needs { Apple } {
+    // a video picture on its way out must not be overtaken; the empty first one may
+    if v.latest == 0 || v.encoding && !(v.coder != 0 && v.aim == .Wake) { return FAR }
+    let count = count_of(v.dirty)
+    if count == 0 || v.full() { return FAR }
+    if at < v.not_before { return v.not_before }
+    if v.flight.len() == 1 && !v.need_key {
+        let wait = v.link.hold(v.shape.gap(), v.last_shown, at)
+        if wait > 1.0 { return at + wait }
+    }
+
+    // Exact pixels right away, unless it is a film. Every so often one message
+    // may be large: with a page's picture up to date, scrolling it is tiny.
+    if v.coder != 0 && at >= v.film_until {
+        let small = v.link.bytes(8.0, 60000, 360000)
+        let catching = at >= v.catch_at
+        let limit = if !catching { small } else if v.fresh { std.num.max(small, 400000) } else { std.num.max(small, v.link.bytes(80.0, 200000, CODED)) }
+        let n = v.send_coded(v.grid.rects(v.dirty, 1000, 1000), limit, false, v.dirty_since, at)
+        if n > 0 && n <= small { v.catch_for = CATCH } else if catching {
+            v.catch_at = at + v.catch_for
+            v.catch_for = (v.catch_for * 2.0).min(4000.0)
+        }
+        if n > 0 {
+            for i in 0..v.dirty.len() { if v.dirty[i] { v.dirty[i] = false ; v.lossy[i] = false } }
+            v.fresh = false
+            v.film_for = 200.0
+            v.totals.exact += 1
+            return FAR
+        }
+        v.film_until = at + if v.fresh { 40.0 } else { v.film_for }
+        v.film_for = (v.film_for * 2.0).min(800.0)
+    }
+    if v.encoding { return FAR }
+    // typing, a blinking caret, a hover: exact pixels right away
+    if v.coder == 0 && !v.need_key && !v.fresh && v.big_tiles == 0 && count <= std.num.max(24, v.grid.count() / 10) {
+        let rects = v.grid.rects(v.dirty, 8, 1)
+        let sizes = std.bytes.Bytes.new()
+        let total = v.pack(rects, false, mut sizes)
+        if total > 0 && total <= v.link.bytes(8.0, 30000, 360000) {
+            for i in 0..v.dirty.len() { if v.dirty[i] { v.dirty[i] = false ; v.lossy[i] = false } }
+            v.totals.exact += 1
+            v.send_tiles(rects, sizes, total, false, false, v.dirty_since, at)
+            return FAR
+        }
+        Apple.pack_clear()
+        v.big_tiles = 12
+    }
+    if v.big_tiles > 0 { v.big_tiles -= 1 }
+
+    if v.encoder == 0 {   // a browser without video: JPEG, then exact
+        let rects = v.grid.rects(v.dirty, 8, 2)
+        let sizes = std.bytes.Bytes.new()
+        let total = v.pack(rects, true, mut sizes)
+        if total == 0 { Apple.pack_clear() ; return at + 100.0 }
+        for i in 0..v.dirty.len() { if v.dirty[i] { v.dirty[i] = false ; v.lossy[i] = true } }
+        v.need_key = false
+        v.fresh = false
+        v.send_tiles(rects, sizes, total, true, false, v.dirty_since, at)
+        return FAR
+    }
+    let key = v.need_key
+    let first = key || v.fresh
+    for i in 0..v.dirty.len() { v.marked[i] = v.dirty[i] ; v.dirty[i] = false }
+    v.marked_since = v.dirty_since
+    v.marked_newest = v.latest_at
+    v.need_key = false
+    v.encode(v.latest, .Show, key, if first && v.link.detail().is_some() { FIRST_DETAIL } else { 0 }, at)
+    FAR
+}
+
+/// Once something has been still for a moment, replace its video pixels with
+/// exact ones, in pieces small enough not to hold up new changes.
+priv fn Viewer.refine(mut v: Viewer, at: f64) -> f64 needs { Apple } {
+    if v.latest == 0 || !any(v.lossy) { v.refining = false ; return FAR }
+    if !v.refining { v.refining = true ; v.refine_at = at + 20.0 }
+    if at < v.refine_at { return v.refine_at }
+    v.refine_at = at + 12.0
+    let next = v.refine_at
+    v.nudge(at)
+    // on a long way several pieces may follow each other, as long as they do not queue
+    let under = 0u64
+    for s in v.flight { if s.refine { under += 1 } }
+    if v.encoding || under >= 4 || v.flight.len() - under > 1 { return next }
+    let piece = v.link.bytes(8.0, 60000, 900000)
+    if under > 0 && v.on_their_way() + piece > v.link.load(10.0) { return next }
+    let some: Vec<bool> = Vec.with_capacity<bool>(v.lossy.len())
+    let moving = false
+    let found = false
+    for i in 0..v.lossy.len() {
+        let still = at - v.changed[i] > STILL
+        if !still { moving = true }
+        let ripe = still && v.lossy[i] && !v.dirty[i]
+        if ripe { found = true }
+        some.push(ripe)
+    }
+    if !found || moving && under > 0 { return next }
+    let budget = if moving { piece / 4 } else { piece }
+    if v.coder != 0 {
+        // as many squares as went last time, and more or fewer the next
+        let n = 0u64
+        let chosen: Vec<bool> = Vec.with_capacity<bool>(some.len())
+        for s in some { let take = s && n < v.few ; if take { n += 1 } ; chosen.push(take) }
+        if v.send_coded(v.grid.rects(chosen, 1000, 1000), budget, true, at, at) > 0 {
+            for i in 0..chosen.len() { if chosen[i] { v.lossy[i] = false } }
+            v.totals.refine += 1
+            v.few = std.num.min(n * 2, 1000000)
+        } else { v.few = std.num.max(n / 2, 1) }
+        return next
+    }
+    let step = if budget < 200000 { 4u64 } else { 12u64 }
+    let all = v.grid.rects(some, 8, 1)
+    let sizes = std.bytes.Bytes.new()
+    let done = 0u64
+    let total = 0u64
+    while done < all.len() && total < budget {
+        let to = std.num.min(done + step, all.len())
+        let n = v.pack(all[done..to], false, mut sizes)
+        if n == 0 { Apple.pack_clear() ; return next }
+        total += n
+        done = to
+    }
+    for i in 0..done { v.grid.clear(all[i], mut v.lossy) }
+    v.totals.refine += 1
+    v.send_tiles(all[0..done], sizes, total, false, true, at, at)
+    next
+}
+
+/// Some hardware decoders show a picture only once the next one arrives. When
+/// things go still, repeat the last picture to push it out.
+priv fn Viewer.nudge(mut v: Viewer, at: f64) needs { Apple } {
+    if v.encoder == 0 || v.encoding || v.nudges >= 4 || v.flight.len() == 0 || any(v.dirty) { return }
+    let last = v.flight[v.flight.len() - 1]
+    if !last.video || at - last.at <= v.link.rtt() + 50.0 { return }
+    v.nudges += 1
+    v.encode(v.latest, .Nudge, false, 0, at)
+}
+
+// ---- what the browser says back
+
+pub fn Viewer.acked(mut v: Viewer, id: u32, got: f64, shown: f64, video: bool, at: f64) needs { Apple } {
+    let i = 0u64
+    while i < v.flight.len() && v.flight[i].id != id { i += 1 }
+    if i == v.flight.len() { return }
+    let s = v.flight[i]
+    let _ = try v.flight.remove(i)
+    let took = at - s.at   // on the network, there and back
+    if shown >= 0.0 {
+        took -= shown - got
+        if v.tracing { v.trips.push(Trip { newest: s.newest, sent: s.at, got, shown, bytes: s.bytes, refine: s.refine, video }) }
+        v.link.shown(s.bytes, s.at, got, shown, s.alone, video)
+        if v.link.offset() is .Some(offset) {
+            took = took.min(got + offset - s.at + v.link.rtt() / 2.0)   // a late answer is no late picture
+            v.last_shown = shown + offset
+            let delay = shown + offset - s.drawn
+            if !s.refine && delay > -5.0 && delay < 60000.0 {
+                v.delays.push(delay.max(0.0))
+                if v.history.len() < 200000 { v.history.push(delay.max(0.0)) }
+            }
+        }
+    }
+    if !s.refine { v.frames += 1 }
+    v.adapt(took, at)
+}
+
+priv fn Viewer.adapt(mut v: Viewer, took: f64, at: f64) needs { Apple } {
+    if v.encoder == 0 { return }
+    // many late ones in a moment are a hiccup, which nobody can send around
+    if took <= v.link.rtt() + 60.0 { v.congested = 0 } else {
+        if v.congested == 0 { v.troubled_since = at - took }
+        v.congested += 1
+    }
+    let pixels = (v.shape.w * v.shape.h * v.shape.hz).to_f64()
+    let top = std.num.min(80000000, (pixels * 0.35).to_u64())
+    let before = v.bitrate
+    let changed = true
+    if !v.rated && v.link.first_rate(top) is .Some(first) {
+        v.rated = true
+        v.bitrate = first
+    } else if v.congested >= 3 && at - v.troubled_since > 350.0 && at - v.rate_changed > 300.0 {
+        // below the least the encoder leaves out pictures
+        v.bitrate = std.num.max((pixels * 0.045).to_u64(), v.bitrate * 7 / 10)
+        v.rougher = std.num.min(4, v.rougher + 1)
+    } else if v.congested == 0 && at - v.rate_changed > 700.0 && (v.bitrate < top || v.rougher > 0) {
+        v.bitrate = std.num.min(top, v.bitrate * 11 / 10)
+        if v.rougher > 0 { v.rougher -= 1 }
+    } else { changed = false }
+    if changed {
+        v.rate_changed = at
+        v.congested = 0
+        if v.bitrate != before { Apple.encoder_rate(v.encoder, v.bitrate) }
+    }
+    v.set_detail()
+}
+
+// ---- time
+
+priv fn Viewer.every_second(mut v: Viewer, at: f64) needs { Apple } {
+    if at - v.heard > 6000.0 { v.lost = true ; return }
+    let mid = quantile(v.delays, 0.5, -1.0)
+    v.fps = v.frames
+    v.megabits = (v.bytes.to_f64() * 8.0 / 100000.0).round() / 10.0
+    if mid >= 0.0 { v.delay = (mid * 10.0).round() / 10.0 }
+    let shown = if mid >= 0.0 { num(mid) } else { "null" }
+    say(v.peer, "{\"t\":\"stats\",\"fps\":${v.frames},\"video\":${v.videos},\"delay\":$shown,\"rtt\":${num(v.link.rtt())},\"work\":${num(v.link.work())},\"mbps\":${v.megabits},\"limit\":${v.bitrate / 1000000}}")
+    v.note()
+    v.delays.clear()
+    v.link.next_second()
+    v.try_hardware(at)
+    v.bytes = 0
+    v.frames = 0
+    v.videos = 0
+    if v.running && v.latest == 0 && at - v.started_at > 4000.0 { v.failed("The extra screen sent no picture, trying again", at) ; return }
+    // Unanswered though later beats were: the page lost it. If those are
+    // missing too it is the connection, and everything is still to come.
+    if v.flight.len() > 0 && at - v.flight[0].at > 3000.0 && v.link.answered > v.flight[0].at + 1000.0 {
+        let stuck = v.full()
+        v.flight.clear()
+        if stuck {   // the page lost track; start clean
+            v.need_key = true
+            v.recode = true
+            v.mark_all(at)
+        }
+    }
+}
+
+/// What the link is really like, for `log show --predicate 'subsystem == "dev.zaydk.SecondMonitor"'`.
+priv fn Viewer.note(v: Viewer) needs { Apple } {
+    if v.delays.len() == 0 && v.link.trips.len() == 0 { return }
+    let line = "screen ${v.id}: delay ${whole(v.delays, 0.5)}/${whole(v.delays, 0.95)} trip ${whole(v.link.trips, 0.5)}/${whole(v.link.trips, 0.95)}, there ${whole(v.link.there, 0.5)}/${whole(v.link.there, 0.95)} ms (median/slow), ${v.frames} updates, ${v.videos} video, ${v.megabits} Mbit/s, limit ${v.bitrate / 1000000}, decode ${v.link.work().to_i64()} ms, link ${((v.link.capacity() ?? 0.0) / 1000.0).to_i64()} Mbit/s"
+    Apple.log(line)
+}
+priv fn whole(v: [f64], q: f64) -> i64 { quantile(v, q, -1.0).to_i64() }
+
+/// The pointer travels apart from the picture, so moving it costs a few bytes
+/// and never waits for a video frame.
+priv fn Viewer.point(mut v: Viewer, display: u32, at: f64) -> f64 needs { Apple, Mac } {
+    if at < v.pointer_at { return v.pointer_at }
+    let raw = Apple.pointer()
+    let moved = raw != v.pointer
+    if moved {
+        v.pointer = raw
+        v.pointer_moved = at
+        let b = Mac.bounds(display)
+        let x = std.f32.from_bits((raw & 0xFFFFFFFF).to_u32()).to_f64()
+        let y = std.f32.from_bits((raw >> 32).to_u32()).to_f64()
+        let inside = b.w > 0.0 && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h
+        if inside || v.pointer_in {
+            v.pointer_in = inside
+            Apple.send(v.peer, cursor_message((x - b.x) / b.w.max(1.0), (y - b.y) / b.h.max(1.0), inside), [], 0)
+        }
+    }
+    if v.pointer_in {
+        let seed = Apple.pointer_seed() + 1
+        if seed != v.pointer_seed { v.pointer_seed = seed ; Apple.pointer_shape() }
+    }
+    v.pointer_at = at + (if at - v.pointer_moved < 1000.0 || v.pointer_in { 8.0 } else { 16.0 })
+    v.pointer_at
+}
+
+pub fn Viewer.pointer_shape(v: Viewer, shape: [u8]) needs { Apple } {
+    if !v.running || !v.pointer_in || shape.len() < 17 { return }
+    Apple.send(v.peer, cursor_shape_message(shape, v.shape.w.to_f64() / v.shape.pw.to_f64()), [], 0)
+}
+
+/// Does whatever is due, and returns when something will be again.
+pub fn Viewer.step(mut v: Viewer, display: u32, at: f64) -> f64 needs { Apple, Mac } {
+    if v.peer == 0 { return FAR }
+    if v.retry_at > 0.0 && at >= v.retry_at { v.start_picture(at) }
+    if at >= v.beat_at {
+        say(v.peer, "{\"t\":\"hb\",\"s\":$at}")
+        v.beat_at = (v.beat_at + BEAT).max(at + BEAT / 2.0)
+    }
+    if at >= v.second_at { v.second_at = at + 1000.0 ; v.every_second(at) }
+    let next = v.beat_at.min(v.second_at)
+    if v.retry_at > 0.0 { next = next.min(v.retry_at) }
+    if !v.running || v.lost { return next }
+    let until = v.asked_at + if v.aim == .Wake { 3000.0 } else { PATIENCE }   // the first one includes its start
+    if v.encoding && !v.software {
+        if at >= until { v.give_up_hardware(at) }
+        else { next = next.min(until) }
+    }
+    next = next.min(v.pump(at))
+    next = next.min(v.refine(at))
+    if v.encoding && !v.software { next = next.min(v.asked_at + if v.aim == .Wake { 3000.0 } else { PATIENCE }) }
+    if display != 0 { next = next.min(v.point(display, at)) }
+    next
+}
+
+/// Whether everything on the other side is exact by now.
+pub fn Viewer.settled(v: Viewer) -> bool {
+    v.latest != 0 && !v.encoding && v.flight.len() == 0 && !any(v.dirty) && !any(v.lossy)
+}

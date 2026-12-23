@@ -1,0 +1,109 @@
+/// What `apple/apple.m` offers, and what happens there.
+namespace app
+
+
+pub extern service Apple {
+    fn now_ns() -> u64 = "ap_now";
+    fn next(until: u64, mut words: [u64], mut data: [u8]) -> u64 = "ap_next";
+
+    fn listen(which: u64, port: u64, p12: [u8], password: [u8]) -> u64 = "ap_listen";
+    fn unlisten(which: u64) = "ap_unlisten";
+    fn send(id: u64, head: [u8], body: [u8], last: u64) = "ap_send";
+    fn send_packed(id: u64, head: [u8]) = "ap_send_packed";
+    fn close(id: u64) = "ap_close";
+    fn addresses(mut out: [u8]) -> u64 = "ap_addresses";
+
+    fn use_packer(f: std.ffi.CFn<fn([u8], u64, u64, u64, mut [u8], mut [u8]) -> u64>) = "ap_use_packer";
+    @c_symbol("sm_tile")
+    fn packer() -> std.ffi.CFn<fn([u8], u64, u64, u64, mut [u8], mut [u8]) -> u64>;
+    fn pack(frame: u64, rects: [u8], photo: u64, mut sizes: [u8]) -> u64 = "ap_pack";
+    fn pack_clear() = "ap_pack_clear";
+    fn use_coder(f: std.ffi.CFn<fn(u64, [u8], u64, [u32], u64, mut [u8]) -> u64>) = "ap_use_coder";
+    @c_symbol("sm_code")
+    fn coder() -> std.ffi.CFn<fn(u64, [u8], u64, [u32], u64, mut [u8]) -> u64>;
+    fn code(frame: u64, key: u64, rects: [u32], limit: u64, mut out: [u8]) -> u64 = "ap_code";
+    fn decoder(mut out: [u8]) -> u64 = "ap_decoder";
+    fn frame_free(frame: u64) = "ap_frame_free";
+    fn frame_blank(w: u64, h: u64) -> u64 = "ap_frame_blank";
+
+    fn may_look() -> u64 = "ap_may_look";
+    fn look(who: u64, run: u64, display: u32, w: u64, h: u64) = "ap_look";
+    fn blink(who: u64) = "ap_blink";
+
+    fn encoder(w: u64, h: u64, fps: u64, bitrate: u64, kind: u64) -> u64 = "ap_encoder";
+    fn encoder_rate(e: u64, bits: u64) = "ap_encoder_rate";
+    fn encoder_detail(e: u64, finest: u64) = "ap_encoder_detail";
+    fn encoder_free(e: u64) = "ap_encoder_free";
+    fn encode(e: u64, who: u64, turn: u64, frame: u64, key: u64, quantiser: u64) = "ap_encode";
+
+    fn pointer() -> u64 = "ap_pointer";
+    fn pointer_seed() -> u64 = "ap_pointer_seed";
+    fn pointer_shape() = "ap_pointer_shape";
+
+    fn run(engine: std.ffi.CFn<fn() -> ()>, menu: u64) = "ap_run";
+    @c_symbol("sm_engine")
+    fn engine() -> std.ffi.CFn<fn() -> ()>;
+    fn exit(code: u64) = "ap_exit";
+    fn log(line: [u8]) = "ap_log";
+    fn menu(text: [u8]) = "ap_menu";
+    fn ask(who: [u8], code: [u8]) = "ap_ask";
+    fn unask() = "ap_unask";
+    fn refuse() = "ap_refuse";
+    fn at_login(set: u64) -> u64 = "ap_at_login";
+    fn page(mut out: [u8]) -> u64 = "ap_page";
+    fn open_url(url: [u8]) = "ap_open";
+    fn copy(text: [u8]) = "ap_copy";
+
+    // bench/pattern.m: a drawn picture instead of the screen
+    fn draw(who: u64, run: u64, scene: [u8], w: u64, h: u64, hz: u64) = "ap_draw";
+    fn draw_stop(who: u64) = "ap_draw_stop";
+    fn draw_save(who: u64, path: [u8]) -> u64 = "ap_draw_save";
+    fn line_reader() = "ap_line_reader";
+    fn wall() -> u64 = "ap_wall";
+}
+
+/// The one tile packer, called by Apple's threads.
+@c_fn("sm_tile")
+pub fn sm_tile(src: [u8], stride: u64, w: u64, h: u64, mut scratch: [u8], mut out: [u8]) -> u64 {
+    tiles.pack(src, stride, w, h, mut scratch, mut out)
+}
+
+/// Codes rectangles of a picture for the page, which holds the same picture.
+/// `key` is a boxed `codec.Encoder`.
+@c_fn("sm_code")
+pub fn sm_code(key: u64, src: [u8], stride: u64, rects: [u32], limit: u64, mut out: [u8]) -> u64 {
+    let e = std.hot.box_take<codec.Encoder>(key)
+    defer std.hot.box_put(key, move e)
+    codec.encode(mut e, src, stride, rects, limit, mut out)
+}
+
+@derive(Copy, Eq)
+pub enum Kind { None, Listening, NotListening, Opened, Data, Closed, Picture, Blind, Encoded, Pointer, Menu, Quit, Line }
+
+/// Something that happened. The words are those of `Event` in apple/apple.h.
+@derive(Copy)
+pub struct Event { kind: Kind, who: u64, a: u64, b: u64, c: u64, frame: u64, at: f64 }
+
+priv fn kind_of(n: u64) -> Kind {
+    match n {
+        1 => .Listening, 2 => .NotListening, 3 => .Opened, 4 => .Data, 5 => .Closed, 6 => .Picture,
+        7 => .Blind, 8 => .Encoded, 9 => .Pointer, 10 => .Menu, 11 => .Quit, 12 => .Line, _ => .None,
+    }
+}
+
+/// Milliseconds since the Mac started, the time base of everything we measure.
+pub fn now() -> f64 needs { Apple } { Apple.now_ns().to_f64() / 1000000.0 }
+
+/// Wait for the next event, at most until `until` (ms). Its bytes are the
+/// first `.1` of `data`.
+pub fn wait(until: f64, mut data: std.bytes.Bytes) -> (Event, u64) needs { Apple } {
+    let words: [u64; 8] = [0; 8]
+    let limit = (until.max(0.0) * 1000000.0).to_u64()
+    let got = Apple.next(limit, mut words, mut data.slice_mut(0, data.len()))
+    if got == 2 {
+        data.resize(words[7] + words[7] / 4, 0)
+        got = Apple.next(limit, mut words, mut data.slice_mut(0, data.len()))
+    }
+    if got != 1 { return (Event { kind: .None, who: 0, a: 0, b: 0, c: 0, frame: 0, at: 0.0 }, 0) }
+    (Event { kind: kind_of(words[0]), who: words[1], a: words[2], b: words[3], c: words[4], frame: words[5], at: words[6].to_f64() / 1000000.0 }, words[7])
+}

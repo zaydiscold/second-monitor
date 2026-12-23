@@ -67,6 +67,7 @@ public final class Engine {
         queue.async { [self] in
             if let port { settings.port = port }
             listen()
+            DispatchQueue.global(qos: .utility).async { VideoEncoder.wake() }
         }
     }
 

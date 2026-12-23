@@ -134,6 +134,100 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(Link().firstRate(top: 1))
     }
 
+    func testLinkOnUnevenWiFi() {
+        func link(megabits: [Double], trips: [Double]) -> Link {
+            var l = Link()
+            for (i, trip) in trips.enumerated() {
+                let t = Double(i) * 50
+                l.beat(sent: t, theirs: t + trip / 2, now: t + trip)
+            }
+            for (i, speed) in megabits.enumerated() {
+                let t = Double(i) * 50 + l.rtt / 2 - l.offset!
+                l.shown(bytes: 100_000, sent: Double(i) * 50, got: t + 800 / speed, shown: t + 800 / speed, alone: true, video: false)
+            }
+            return l
+        }
+        let quick = Array(repeating: 6.0, count: 40)
+        // a few samples held up on the air do not make a connection slow
+        XCTAssertEqual(link(megabits: [20, 50, 50, 50, 10, 50, 50, 50], trips: quick).capacity! / 1000, 50, accuracy: 0.1)
+        // one slow trip in twenty changes nothing, one in five does
+        let calm = quick.enumerated().map { $0.offset % 20 == 7 ? 60 : $0.element }
+        let uneven = quick.enumerated().map { $0.offset % 5 == 4 ? 60 : $0.element }
+        XCTAssertEqual(link(megabits: [], trips: calm).lag, 6)
+        XCTAssertEqual(link(megabits: [], trips: uneven).lag, 60)
+        XCTAssertEqual(link(megabits: [], trips: calm).room(gap: 1000 / 60), 3)
+        XCTAssertEqual(link(megabits: [], trips: uneven).room(gap: 1000 / 60), 7)
+        // and once the slow trips are two seconds old it is forgotten
+        XCTAssertEqual(link(megabits: [], trips: uneven + quick).lag, 6)
+        // 50 Mbit/s for 6 + 25 ms is 194 KB
+        let wifi = link(megabits: [50, 50, 50], trips: quick), cable = link(megabits: [900, 900, 900], trips: quick)
+        XCTAssertEqual(Double(wifi.load(queue: 25)), 193_750, accuracy: 100)
+        XCTAssertEqual(Link().load(queue: 25), 100_000)
+        // rougher pictures only where size matters, and until that is known
+        XCTAssertEqual([Link(), wifi, cable].map(\.detail), [27, 27, nil])
+        // the last beat sent that got its answer, in whatever order they come
+        var l = Link()
+        l.beat(sent: 100, theirs: 0, now: 180)
+        l.beat(sent: 50, theirs: 0, now: 190)
+        XCTAssertEqual(l.answered, 100)
+    }
+
+    func testSlowAnswersHoldNothingUp() {
+        // there in 10 ms each time; answers take 10 ms at first, then up to 800
+        func link(there: (Int) -> Double, back: (Int) -> Double, measured: Int = 5) -> Link {
+            var l = Link()
+            for i in 0..<60 {
+                let t = Double(i) * 50, one = there(i)
+                l.beat(sent: t, theirs: t + one - 5000, now: t + one + back(i))
+            }
+            for i in 0..<measured { let t = Double(i) * 50; l.shown(bytes: 100_000, sent: t, got: t + 26 - 5000, shown: t + 27 - 5000, alone: true, video: false) }
+            return l
+        }
+        let slowBack = link(there: { _ in 10 }, back: { $0 < 5 ? 10 : Double($0 % 8) * 100 + 100 })
+        let queued = link(there: { $0 < 5 ? 10 : Double($0 % 8) * 100 + 100 }, back: { _ in 10 })
+        XCTAssertTrue(slowBack.clear)
+        XCTAssertFalse(queued.clear)
+        XCTAssertGreaterThan(slowBack.room(gap: 1000 / 60), 45)   // 800 ms of pictures
+        XCTAssertEqual(queued.room(gap: 1000 / 60), 8)
+        XCTAssertGreaterThan(slowBack.load(queue: 25), 4 * queued.load(queue: 25))
+        // also while the speed is unknown: 20 Mbit/s for 800 ms is 2 MB
+        XCTAssertGreaterThan(link(there: { _ in 10 }, back: { _ in 800 }, measured: 0).load(queue: 0), 2_000_000 - 1)
+        XCTAssertFalse(Link().clear)
+        XCTAssertTrue(slowBack.arrived(sent: 0, now: 200))
+        XCTAssertFalse(slowBack.arrived(sent: 0, now: 100))
+        XCTAssertFalse(queued.arrived(sent: 0, now: 2000))   // up to 800 ms there
+        XCTAssertTrue(queued.arrived(sent: 0, now: 2500))
+        XCTAssertFalse(Link().arrived(sent: 0, now: 1e6))
+    }
+
+    func testPacketsCarryTheLabelForLiveVideo() throws {
+        let q = DispatchQueue(label: "t"), server = WebServer(queue: q, page: { Data() }, onPeer: { _ in }), up = expectation(description: "up")
+        server.onState = { _ in up.fulfill() }
+        try q.sync { try server.start(port: 0, identity: nil) }
+        defer { q.sync { server.stop() } }
+        wait(for: [up], timeout: 5)
+        func name(_ fd: Int32, _ get: (Int32, UnsafeMutablePointer<sockaddr>, UnsafeMutablePointer<socklen_t>) -> Int32) -> UInt16? {
+            var a = sockaddr_in(), n = socklen_t(16)
+            let ok = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { get(fd, $0, &n) } } == 0
+            return ok && a.sin_family == sa_family_t(AF_INET) ? UInt16(bigEndian: a.sin_port) : nil
+        }
+        let me = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(me) }
+        var to = sockaddr_in()
+        to.sin_len = 16; to.sin_family = sa_family_t(AF_INET); to.sin_addr.s_addr = inet_addr("127.0.0.1"); to.sin_port = q.sync { server.port }.bigEndian
+        XCTAssertEqual(withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(me, $0, 16) } }, 0)
+        let mine = try XCTUnwrap(name(me, getsockname))
+        var label: Int32 = 0
+        for _ in 0..<100 where label == 0 {
+            usleep(20_000)
+            for fd in Int32(3)..<256 where name(fd, getpeername) == mine {
+                var n = socklen_t(4)
+                getsockopt(fd, IPPROTO_IP, IP_TOS, &label, &n)
+            }
+        }
+        XCTAssertEqual(label, 0x88)
+    }
+
     func testEveryScreenKeepsItsNumber() {
         var s = HostSettings()
         XCTAssertEqual([s.screen("a"), s.screen("b"), s.screen("a")].map(\.serial), [1, 2, 1])
@@ -148,14 +242,32 @@ final class CoreTests: XCTestCase {
     }
 
     /// Macs without the low-latency encoder use the next best.
+    func testRoughPiecesAreSmallAndWhole() throws {
+        var b: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 200, 100, kCVPixelFormatType_32BGRA, nil, &b)
+        CVPixelBufferLockBaseAddress(b!, [])
+        let p = CVPixelBufferGetBaseAddress(b!)!.assumingMemoryBound(to: UInt8.self), step = CVPixelBufferGetBytesPerRow(b!)
+        for y in 0..<100 { for x in 0..<200 { for (c, v) in [40, 90, x < 128 ? 200 : 20, 255].enumerated() { p[y * step + x * 4 + c] = UInt8(v) } } }
+        CVPixelBufferUnlockBaseAddress(b!, [])
+        let rects = [TileRect(x: 0, y: 0, w: 128, h: 100), TileRect(x: 128, y: 64, w: 72, h: 36)]
+        for (r, d) in zip(rects, TilePacker.rough(b!, rects)) {
+            XCTAssertLessThan(d.count, r.w * r.h)
+            let image = try XCTUnwrap(NSBitmapImageRep(data: d))
+            XCTAssertEqual([image.pixelsWide, image.pixelsHigh], [r.w, r.h])
+            XCTAssertEqual(image.colorAt(x: r.w / 2, y: r.h / 2)!.redComponent, r.x == 0 ? 200 / 255 : 20 / 255, accuracy: 0.03)
+        }
+        XCTAssertEqual(TilePacker.rough(b!, []).count, 0)
+    }
+
     func testEveryKindOfEncoderWorks() throws {
         for kind in 0..<3 {
             let q = DispatchQueue(label: "t"), e = try VideoEncoder(width: 1280, height: 800, fps: 60, bitrate: 20_000_000, kinds: kind..<3, queue: q)
+            e.setDetail(27)
             for i in 0..<5 {
                 var b: CVPixelBuffer?
                 CVPixelBufferCreate(nil, 1280, 800, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &b)
                 let done = expectation(description: "kind \(kind), picture \(i) comes straight out")
-                e.encode(b!, key: i == 0) { XCTAssertNotNil($0); XCTAssertEqual($0?.key, i == 0); done.fulfill() }
+                e.encode(b!, key: i == 0, quantiser: i == 1 ? 34 : nil) { XCTAssertNotNil($0); XCTAssertEqual($0?.key, i == 0); done.fulfill() }
                 wait(for: [done], timeout: 5)
             }
             e.stop()
@@ -188,6 +300,8 @@ final class CoreTests: XCTestCase {
         for bad in ["", "GET /", "GET / HTTP/2\r\n", "GET / HTTP/1.1\r\nbroken"] { XCTAssertNil(HTTPRequest(Data(bad.utf8)), bad) }
     }
 
+    /// What the other encoders of this Mac write, and the same with the
+    /// promise: bitstream_restriction_flag 1, max_num_reorder_frames 0.
     func testAnnexB() {
         XCTAssertEqual(VideoEncoder.annexB([0, 0, 0, 2, 9, 8, 0, 0, 0, 1, 7]), Data([0, 0, 0, 1, 9, 8, 0, 0, 0, 1, 7]))
         XCTAssertNil(VideoEncoder.annexB([0, 0, 0, 9, 1]))

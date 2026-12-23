@@ -1,0 +1,42 @@
+namespace page
+
+priv fn same(raw: [u8], level: u8) -> bool {
+    let z = std.compress.deflate.deflate_level(raw, level)
+    let out = std.bytes.Bytes.zeroed(raw.len())
+    if unpack(z.view_of(), mut out.slice_mut(0, raw.len())).to_u64() != raw.len() { return false }
+    for i in 0..raw.len() { if out.view_of()[i] != raw[i] { return false } }
+    true
+}
+
+priv fn picture(kind: u64, size: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let x: u64 = 88172645463325252 + kind
+    for i in 0..size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        let b: u64 = if kind == 0 { 255 } else if kind == 1 { x & 255 } else if kind == 2 { (i / 4) & 255 } else if (x & 31) == 0 { x >> 9 & 255 } else { i % 4 * 60 }
+        v.push(b.to_u8())
+    }
+    v
+}
+
+test "every kind of tile comes back" {
+    for kind in 0..4u64 {
+        for size in [4u64, 64, 1000, 16384, 131072] {
+            let raw = picture(kind, size)
+            for level in [0u8, 1, 6, 9] { assert same(raw.view_of(), level) }
+        }
+    }
+}
+
+test "damage and wrong sizes give nothing" {
+    let raw = picture(3, 16384)
+    let z = std.compress.deflate.deflate_level(raw.view_of(), 6)
+    let out = std.bytes.Bytes.zeroed(16388)
+    assert unpack(z.view_of(), mut out.slice_mut(0, 16388)) == 0
+    assert unpack(z.view_of(), mut out.slice_mut(0, 16380)) == 0
+    assert unpack(z.view_of()[0..z.len() / 2], mut out.slice_mut(0, 16384)) == 0
+    assert unpack(z.view_of()[0..0], mut out.slice_mut(0, 16384)) == 0
+    assert unpack(z.view_of(), mut out.slice_mut(0, 16384)) == 16384
+}

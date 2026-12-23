@@ -7,6 +7,10 @@ struct Link {
     private var rates: [Double] = []
     private var works: [Double] = []
     private(set) var trips: [Double] = []
+    private var lately: [Double] = []                        // the last two seconds of trips
+    private var there: [Double] = []                         // and of the way there alone
+    /// When the last beat they answered was sent. Whatever left before it has arrived.
+    private(set) var answered = 0.0
 
     var ready: Bool { !best.isEmpty }
     /// The round trip without queues in the way.
@@ -18,16 +22,23 @@ struct Link {
     /// and one that was busy for a moment is fast again at once.
     var work: Double { works.min() ?? 5 }
     private var last = 0.0
-    var capacity: Double? { rates.count >= 3 ? Self.middle(rates) : nil }
-
-    static func middle(_ v: [Double]) -> Double? { v.isEmpty ? nil : v.sorted()[v.count / 2] }
+    /// Slow starts and waits for a turn on the air only ever make a connection
+    /// look slower than it is, so the better samples count.
+    var capacity: Double? { rates.count >= 3 ? rates.sorted()[rates.count * 3 / 4] : nil }
+    /// A round trip as slow as one in ten is.
+    var lag: Double { lately.isEmpty ? rtt : lately.sorted()[lately.count * 9 / 10] }
 
     mutating func beat(sent: Double, theirs: Double, now: Double) {
         let trip = now - sent
         guard trip >= 0 else { return }
         trips.append(trip)
+        lately.append(trip)
+        if lately.count > 40 { lately.removeFirst() }
+        answered = max(answered, sent)
         let new = (rtt: trip, offset: sent + trip / 2 - theirs)
         if let last = best.last { if trip < last.rtt { best[best.count - 1] = new } } else { best = [new] }
+        if let offset { there.append(theirs + offset - sent) }
+        if there.count > 40 { there.removeFirst() }
     }
 
     mutating func nextSecond() {
@@ -52,11 +63,26 @@ struct Link {
         if rates.count > 15 { rates.removeFirst() }
     }
 
-    /// How many pictures may be on their way at once: enough to keep a fast
-    /// computer busy, few enough that none queue up in front of a slow one.
+    /// Whether pictures get there without a wait, however long the answers
+    /// take. Answers travel without our label for the fast lane, and stand in
+    /// line behind whatever this Mac is downloading.
+    var clear: Bool { there.count >= 5 && way < rtt / 2 + 60 }
+    /// A way there as slow as one in ten is.
+    private var way: Double { there.sorted()[there.count * 9 / 10] }
+
+    /// Whether something sent then must have arrived, answered or not: it had
+    /// three times as long as nine in ten take. Exact pieces that did may not
+    /// hold up a new picture.
+    func arrived(sent: Double, now: Double) -> Bool { there.count >= 5 && now - sent > max(150, 3 * way) }
+
+    /// How many pictures may be on their way at once: enough that none waits
+    /// here for an answer on uneven Wi-Fi, few enough that none queue up in
+    /// front of a slow computer. `load` limits them by size. Where only the
+    /// answers are slow nothing queues up, so up to two seconds of them.
     func room(gap: Double) -> Int {
         if slow(gap) { return min(8, 1 + Int(((rtt + Self.ours) / work).rounded(.up))) }
-        return min(8, 3 + Int((rtt + Self.ours) / gap))
+        let most = clear ? max(8, 2000 / gap) : 8
+        return Int(min(most, 3 + ((lag + Self.ours) / gap).rounded(.down)))
     }
 
     private static let ours = 8.0  // reading and encoding
@@ -74,6 +100,20 @@ struct Link {
     /// A first video rate that keeps each picture on the wire for a quarter
     /// of the time between two.
     func firstRate(top: Int) -> Int? { capacity.map { min(top, max(8_000_000, Int($0 * 1000 / 4))) } }
+
+    /// Bytes that may be on their way at once: what fits in a round trip, and
+    /// `ms` worth of waiting in line. Scrolling and typing send nothing large
+    /// enough to learn the speed from; with slow answers a fixed few KB would
+    /// then hold everything up, so 20 Mbit/s is assumed.
+    func load(queue ms: Double) -> Int {
+        guard clear else { return bytes(in: rtt + ms, 100_000...4_000_000) }
+        return min(4_000_000, max(100_000, Int((capacity ?? 20_000) * (min(2000, lag) + ms) / 8)))
+    }
+
+    /// The finest detail video pictures get, as the encoder counts: lower is
+    /// finer. A slow connection shows a slightly rougher picture sooner; exact
+    /// pixels follow once it is still. Nil where size does not matter.
+    var detail: Int? { (capacity ?? 0) < 250_000 ? 27 : nil }
 
     /// Bytes that take `ms` to send, within limits.
     func bytes(in ms: Double, _ limits: ClosedRange<Int>) -> Int {

@@ -1,0 +1,98 @@
+/// The encoder's output, made into what browsers take.
+namespace app
+
+pub struct Video { data: std.bytes.Bytes, codec: str }
+
+/// Length prefixes become start codes. The first part of a key frame is its
+/// header, which names the codec; `promised` says that it already tells
+/// decoders not to wait for pictures out of order. None for damaged data.
+pub fn annex_b(d: [u8], key: bool, promised: bool) -> Option<Video> {
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let codec = ""
+    let at = 0u64
+    while at + 4 <= d.len() {
+        let n = std.bytes.load_u32_be(d, at).to_u64()
+        if n == 0 || at + 4 + n > d.len() { return .None }
+        let part: [u8] = d[at + 4..at + 4 + n]
+        out.push_u32_be(1)
+        if at == 0 && key && n >= 4 {
+            codec = "avc1."
+            std.enc.push_hex(mut codec, part[1..4], 3)
+            if promised { out.push_bytes(part) } else { out.push_bytes(in_order(part)) }
+        } else { out.push_bytes(part) }
+        at += 4 + n
+    }
+    if at != d.len() { .None } else { .Some(Video { data: move out, codec: move codec }) }
+}
+
+priv struct Bits { v: Vec<bool>, at: u64 }
+priv fn Bits.flag(mut b: Bits) -> bool {
+    b.at += 1
+    b.at <= b.v.len() && b.v[b.at - 1]
+}
+priv fn Bits.number(mut b: Bits) -> u64 {
+    let n = 0u64
+    while b.at < b.v.len() && !b.v[b.at] && n < 32 { n += 1 ; b.at += 1 }
+    let v = 0u64
+    for _ in 0..=n { v = v * 2 + (if b.flag() { 1u64 } else { 0u64 }) }
+    if v == 0 { 0 } else { v - 1 }
+}
+priv fn Bits.put(mut b: Bits, v: u64) {
+    let width = 64 - (v + 1).leading_zeros()
+    for _ in 1..width { b.v.push(false) }
+    for i in 0..width { b.v.push(((v + 1) >> (width - 1 - i)) & 1 == 1) }
+}
+
+/// Only the low-latency encoder promises in its header that pictures are
+/// never out of order. Without that, decoders hold several back to be sure.
+/// The promise is the last thing in a header, so it can be added to one that
+/// lacks it.
+pub fn in_order(header: [u8]) -> Vec<u8> {
+    let b = Bits { v: [], at: 24 }
+    let zeros = 0u64
+    for i in 1..header.len() {   // 3 after two zeros is padding
+        let x = header[i]
+        if zeros >= 2 && x == 3 { zeros = 0 ; continue }
+        zeros = if x == 0 { zeros + 1 } else { 0 }
+        for k in 0..8u64 { b.v.push((x.to_u64() >> (7 - k)) & 1 == 1) }
+    }
+    let _ = b.number()
+    let profile = header[1]
+    if profile == 100 || profile == 110 || profile == 122 || profile == 244 {
+        for _ in 0..3 { let _ = b.number() }
+        let _ = b.flag()
+        if b.flag() { return header.to_vec() }
+    }
+    let _ = b.number()
+    let order = b.number()
+    if order == 0 { let _ = b.number() } else if order == 1 { return header.to_vec() }
+    let kept = b.number()    // pictures that later ones may refer to
+    let _ = b.flag()
+    let _ = b.number()
+    let _ = b.number()
+    if !b.flag() { let _ = b.flag() }
+    let _ = b.flag()
+    if b.flag() { for _ in 0..4 { let _ = b.number() } }
+    // the optional part is there, and its last flag, before the closing 1, still 0
+    let has = b.flag()
+    let end = b.v.len()
+    while end > 0 && !b.v[end - 1] { end -= 1 }
+    if !has || end < 2 || end - 1 <= b.at || b.v[end - 2] { return header.to_vec() }
+    b.v.truncate(end - 2)
+    b.v.push(true)
+    b.v.push(true)
+    b.put(0) ; b.put(0) ; b.put(15) ; b.put(15) ; b.put(0)   // the last: none out of order
+    b.put(std.num.max(1, kept))
+    b.v.push(true)
+    while b.v.len() % 8 != 0 { b.v.push(false) }
+    let out: Vec<u8> = [header[0]]
+    zeros = 0
+    for i in 0..b.v.len() / 8 {
+        let x = 0u8
+        for k in 0..8u64 { x = (x << 1) | (if b.v[i * 8 + k] { 1u8 } else { 0u8 }) }
+        if zeros >= 2 && x <= 3 { out.push(3) ; zeros = 0 }
+        out.push(x)
+        zeros = if x == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}

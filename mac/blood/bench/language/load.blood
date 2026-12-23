@@ -1,0 +1,29 @@
+namespace repro
+
+@export("span")
+@overflow(wrap)
+pub fn span(src: [u8], stride: u64, n: u64, h: u64, mut out: [u8]) {
+    if h == 0 || h > 120 || n > 8192 || n > src.len() || n * h > out.len() { return }
+    if h > 1 && stride > (src.len() - n) / (h - 1) { return }
+    for y in 0..h {
+        let i = 0u64
+        while i + 16 <= n {
+            let v = std.simd.u8x16.load(src, y * stride + i)
+            std.simd.u8x16.store(v | std.simd.u8x16.splat(1), mut out, y * n + i)
+            i += 16
+        }
+    }
+}
+
+@export("row")
+@overflow(wrap)
+pub fn row(src: [u8], mut out: [u8]) {
+    let n = src.len()
+    if n < 16 || n != out.len() { return }
+    let i = 0u64
+    while i <= n - 16 {
+        let v = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.store(v | std.simd.u8x16.splat(1), mut out, i)
+        i += 16
+    }
+}

@@ -1,0 +1,311 @@
+/// Extra displays, made with Apple's CGVirtualDisplay, and where they stand
+/// around the real ones. macOS removes them by itself when this program ends,
+/// however that happens. It arranges all displays at once and takes its time,
+/// so one screen changes at a time, in steps that never wait.
+namespace app
+
+/// An Objective-C object, class or message, by its address.
+@derive(Copy, Eq) @repr(transparent) pub struct Obj { raw: u64 }
+@derive(Copy) @repr(C) pub struct Area { x: f64, y: f64, w: f64, h: f64 }
+
+/// The same function under several names: Objective-C has one for every
+/// message, and what it takes depends on the message. Points and sizes go as
+/// two numbers, which is the same thing to the processor.
+pub extern service Mac {
+    fn class(name: std.ffi.CStr) -> Obj = "objc_getClass";
+    fn sel(name: std.ffi.CStr) -> Obj = "sel_registerName";
+    fn release(o: Obj) = "objc_release";
+    fn send(o: Obj, s: Obj) -> Obj = "objc_msgSend";
+    fn send_obj(o: Obj, s: Obj, v: Obj) -> Obj = "objc_msgSend";
+    fn send_text(o: Obj, s: Obj, v: std.ffi.CStr) -> Obj = "objc_msgSend";
+    fn send_u32(o: Obj, s: Obj, v: u32) = "objc_msgSend";
+    fn send_pair(o: Obj, s: Obj, x: f64, y: f64) = "objc_msgSend";
+    fn send_mode(o: Obj, s: Obj, w: u32, h: u32, r: f64) -> Obj = "objc_msgSend";
+    fn ask(o: Obj, s: Obj, v: Obj) -> bool = "objc_msgSend";
+    fn number(o: Obj, s: Obj) -> u32 = "objc_msgSend";
+
+    fn main_display() -> u32 = "CGMainDisplayID";
+    fn bounds(id: u32) -> Area = "CGDisplayBounds";
+    fn online(id: u32) -> u32 = "CGDisplayIsOnline";
+    fn mirrored(id: u32) -> u32 = "CGDisplayIsInMirrorSet";
+    fn active(most: u32, @ptr mut ids: [u32], @ptr mut n: [u32]) -> i32 = "CGGetActiveDisplayList";
+    fn begin(@ptr mut config: [u64]) -> i32 = "CGBeginDisplayConfiguration";
+    fn origin(config: u64, id: u32, x: i32, y: i32) -> i32 = "CGConfigureDisplayOrigin";
+    fn mirror(config: u64, id: u32, of: u32) -> i32 = "CGConfigureDisplayMirrorOfDisplay";
+    fn complete(config: u64, how: u32) -> i32 = "CGCompleteDisplayConfiguration";
+    fn mode(config: u64, id: u32, w: u64, h: u64, pixels: u64) -> u64 = "ap_display_mode";
+    fn pixels(id: u32) -> u64 = "ap_display_pixels";
+}
+
+priv const NONE: Obj = Obj { raw: 0 }
+
+priv struct Screen { serial: u64, side: Side, shape: Shape, display: Obj, id: u32 }
+
+/// One screen on its way to a shape.
+@derive(Copy)
+priv struct Job { serial: u64, attempt: u64, tries: u64, looks: u64, good: u64, applied: bool, x: f64, y: f64 }
+
+pub struct Wall { screens: Vec<Screen>, job: Option<Job>, next: f64, waiting: Vec<u64> }
+
+/// How a request ended.
+pub struct Landed { serial: u64, problem: str }
+
+pub fn Wall.new() -> Wall { Wall { screens: [], job: .None, next: 0.0, waiting: [] } }
+
+priv fn Wall.find(w: Wall, serial: u64) -> u64 {
+    for i in 0..w.screens.len() { if w.screens[i].serial == serial { return i } }
+    w.screens.len()
+}
+
+pub fn Wall.shape_of(w: Wall, serial: u64) -> Shape {
+    let i = w.find(serial)
+    if i < w.screens.len() { w.screens[i].shape } else { NO_SHAPE }
+}
+pub fn Wall.display(w: Wall, serial: u64) -> u32 {
+    let i = w.find(serial)
+    if i < w.screens.len() { w.screens[i].id } else { 0 }
+}
+
+/// Create or resize a screen. `step` says when macOS really uses it.
+pub fn Wall.want(mut w: Wall, serial: u64, shape: Shape, side: Side) {
+    let i = w.find(serial)
+    if i == w.screens.len() {
+        // by serial: the first stands nearest
+        let at = 0u64
+        while at < w.screens.len() && w.screens[at].serial < serial { at += 1 }
+        let _ = try w.screens.insert(at, Screen { serial, side, shape, display: NONE, id: 0 })
+    } else {
+        w.screens[i].side = side
+        w.screens[i].shape = shape
+    }
+    if w.job is .Some(j) && j.serial == serial { w.job = .None }   // start over with the new shape
+    let known = false
+    for s in w.waiting { if s == serial { known = true } }
+    if !known { w.waiting.push(serial) }
+    w.next = 0.0
+}
+
+pub fn Wall.move_to(mut w: Wall, serial: u64, side: Side) needs { Mac, Apple } {
+    let i = w.find(serial)
+    if i == w.screens.len() { return }
+    w.screens[i].side = side
+    if w.job.is_none() { let _ = w.arrange(0) }
+}
+
+pub fn Wall.remove(mut w: Wall, serial: u64) needs { Mac, Apple } {
+    let i = w.find(serial)
+    if i == w.screens.len() { return }
+    if w.job is .Some(j) && j.serial == serial { w.job = .None }
+    let left: Vec<u64> = []
+    for s in w.waiting { if s != serial { left.push(s) } }
+    w.waiting = move left
+    if w.screens[i].display != NONE { Mac.release(w.screens[i].display) }
+    let _ = try w.screens.remove(i)
+    if w.screens.len() > 0 && w.job.is_none() { let _ = w.arrange(0) }
+}
+
+pub fn Wall.remove_all(mut w: Wall) needs { Mac } {
+    for s in w.screens { if s.display != NONE { Mac.release(s.display) } }
+    w.screens.clear()
+    w.waiting.clear()
+    w.job = .None
+}
+
+/// When `step` has something to do next.
+pub fn Wall.due(w: Wall) -> f64 { if w.job.is_none() && w.waiting.len() == 0 { FAR } else { w.next } }
+pub const FAR: f64 = 1000000000000.0
+
+/// The first request sometimes lands in another size, or as a mirror of the
+/// main screen, and a place chosen for the wrong size overlaps it. So look at
+/// what we really got, and ask again until all of it is right.
+pub fn Wall.step(mut w: Wall, at: f64) -> Option<Landed> needs { Mac, Apple } {
+    if at < w.next { return .None }
+    let j = match w.job {
+        .Some(j) => j,
+        .None => {
+            if w.waiting.len() == 0 { return .None }
+            let serial = w.waiting.remove(0) ?? 0
+            Job { serial, attempt: 0, tries: 0, looks: 0, good: 0, applied: false, x: 0.0, y: 0.0 }
+        },
+    }
+    let i = w.find(j.serial)
+    if i == w.screens.len() { w.job = .None ; return .None }
+    let shape = w.screens[i].shape
+    if !j.applied {
+        if w.screens[i].display == NONE || j.attempt == 3 {   // stuck in an old mode: start afresh
+            if w.screens[i].display != NONE { Mac.release(w.screens[i].display) }
+            let d = create(j.serial)
+            w.screens[i].display = d
+            if d == NONE { return w.over(j.serial, "macOS refused to create the extra screen") }
+            w.screens[i].id = Mac.number(d, Mac.sel(c"displayID"))
+        }
+        if !apply(w.screens[i].display, shape) {
+            w.screens[i].shape = NO_SHAPE
+            return w.over(j.serial, "macOS refused a ${shape.pw}×${shape.ph} screen")
+        }
+        j.applied = true
+        j.tries = 0
+        j.looks = 12
+    }
+    if j.looks == 12 {
+        let place = w.arrange(j.serial)
+        j.x = place.x
+        j.y = place.y
+        j.looks = 0
+        j.good = 0
+    }
+    // right in size and place, and still so a moment later
+    let id = w.screens[i].id
+    let b = Mac.bounds(id)
+    let there = sized(id, shape) && (b.x - j.x).abs() <= 1.0 && (b.y - j.y).abs() <= 1.0
+    j.good = if there { j.good + 1 } else { 0 }
+    if j.good == 4 { return w.over(j.serial, "") }
+    j.looks += 1
+    w.next = at + 25.0
+    if j.looks == 12 {
+        j.tries += 1
+        if j.tries == 6 {
+            j.applied = false
+            j.attempt += 1
+            w.next = at + 100.0 * j.attempt.to_f64()
+            if j.attempt == 8 {
+                // the right size in another place is still a usable screen
+                if sized(id, shape) { return w.over(j.serial, "") }
+                w.screens[i].shape = NO_SHAPE
+                return w.over(j.serial, "The extra screen did not reach ${shape.pw}×${shape.ph}")
+            }
+        }
+    }
+    w.job = .Some(j)
+    .None
+}
+
+priv fn Wall.over(mut w: Wall, serial: u64, problem: str) -> Option<Landed> {
+    w.job = .None
+    w.next = 0.0
+    .Some(Landed { serial, problem: problem.clone() })
+}
+
+priv fn sized(id: u32, s: Shape) -> bool needs { Mac } {
+    let b = Mac.bounds(id)
+    Mac.online(id) != 0 && Mac.mirrored(id) == 0 && Mac.pixels(id) == s.pw * (if s.retina() { 2 } else { 1 })
+        && b.w.to_u64() == s.pw && b.h.to_u64() == s.ph
+}
+
+priv fn create(serial: u64) -> Obj needs { Mac } {
+    let d = Mac.send(Mac.class(c"CGVirtualDisplayDescriptor"), Mac.sel(c"new"))
+    if d == NONE { return NONE }
+    let name = Mac.send_text(Mac.class(c"NSString"), Mac.sel(c"stringWithUTF8String:"), c"Second Monitor")
+    let queue = Mac.send(Mac.send(Mac.class(c"NSOperationQueue"), Mac.sel(c"mainQueue")), Mac.sel(c"underlyingQueue"))
+    let _ = Mac.send_obj(d, Mac.sel(c"setName:"), name)
+    let _ = Mac.send_obj(d, Mac.sel(c"setQueue:"), queue)
+    Mac.send_u32(d, Mac.sel(c"setMaxPixelsWide:"), 10240)
+    Mac.send_u32(d, Mac.sel(c"setMaxPixelsHigh:"), 6400)
+    Mac.send_pair(d, Mac.sel(c"setSizeInMillimeters:"), 302.0, 189.0)
+    // macOS remembers windows and settings by these, so every screen keeps its own
+    Mac.send_u32(d, Mac.sel(c"setVendorID:"), 0x5A4D)
+    Mac.send_u32(d, Mac.sel(c"setProductID:"), 0x534D)
+    Mac.send_u32(d, Mac.sel(c"setSerialNum:"), serial.to_u32())
+    Mac.send_pair(d, Mac.sel(c"setRedPrimary:"), 0.640, 0.330)
+    Mac.send_pair(d, Mac.sel(c"setGreenPrimary:"), 0.300, 0.600)
+    Mac.send_pair(d, Mac.sel(c"setBluePrimary:"), 0.150, 0.060)
+    Mac.send_pair(d, Mac.sel(c"setWhitePoint:"), 0.3127, 0.3290)
+    let made = Mac.send_obj(Mac.send(Mac.class(c"CGVirtualDisplay"), Mac.sel(c"alloc")), Mac.sel(c"initWithDescriptor:"), d)
+    Mac.release(d)
+    made
+}
+
+priv fn apply(display: Obj, s: Shape) -> bool needs { Mac } {
+    let mode = Mac.send_mode(Mac.send(Mac.class(c"CGVirtualDisplayMode"), Mac.sel(c"alloc")),
+        Mac.sel(c"initWithWidth:height:refreshRate:"), s.pw.to_u32(), s.ph.to_u32(), s.hz.to_f64())
+    let set = Mac.send(Mac.class(c"CGVirtualDisplaySettings"), Mac.sel(c"new"))
+    Mac.send_u32(set, Mac.sel(c"setHiDPI:"), if s.retina() { 1 } else { 0 })
+    let _ = Mac.send_obj(set, Mac.sel(c"setModes:"), Mac.send_obj(Mac.class(c"NSArray"), Mac.sel(c"arrayWithObject:"), mode))
+    let good = Mac.ask(display, Mac.sel(c"applySettings:"), set)
+    Mac.release(set)
+    Mac.release(mode)
+    good
+}
+
+/// Put every screen in its place, and the one with this serial in its mode
+/// too. Returns its place.
+priv fn Wall.arrange(w: Wall, changed: u64) -> Spot needs { Mac, Apple } {
+    let mine: Vec<Wish> = []
+    let ids: Vec<u32> = []
+    for s in w.screens {
+        if s.display == NONE || s.shape.pw == 0 { continue }
+        mine.push(Wish { side: s.side, w: s.shape.pw.to_f64(), h: s.shape.ph.to_f64() })
+        ids.push(s.id)
+    }
+    let all: [u32; 32] = [0; 32]
+    let n: [u32; 1] = [0]
+    let _ = Mac.active(32, mut all, mut n)
+    let real: Vec<Area> = []
+    for i in 0..n[0].to_u64() { if !ids.contains(all[i]) { real.push(Mac.bounds(all[i])) } }
+    let at = places(Mac.bounds(Mac.main_display()), move real, mine)
+    let place = Spot { x: 0.0, y: 0.0 }
+    let box: [u64; 1] = [0]
+    let open = Mac.begin(mut box) == 0
+    let config = box[0]
+    let k = 0u64
+    for s in w.screens {
+        if s.display == NONE || s.shape.pw == 0 { continue }
+        if s.serial == changed {
+            place = at[k]
+            if open {
+                // Ask for the mode by name: macOS likes to come up in another
+                // one, and then judges the place by that one's size.
+                let _ = Mac.mode(config, s.id, s.shape.pw, s.shape.ph, s.shape.pw * (if s.shape.retina() { 2 } else { 1 }))
+                // never a mirror: that would change the main screen's resolution
+                let _ = Mac.mirror(config, s.id, 0)
+            }
+        }
+        if open { let _ = Mac.origin(config, s.id, at[k].x.to_i32(), at[k].y.to_i32()) }
+        k += 1
+    }
+    if open { let _ = Mac.complete(config, 1) }
+    place
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spot { x: f64, y: f64 }
+@derive(Copy)
+pub struct Wish { side: Side, w: f64, h: f64 }
+
+/// Each centred on the main screen, on its side, against whatever stands
+/// there already: real displays first, then ours in turn.
+pub fn places(main: Area, move taken: Vec<Area>, mine: [Wish]) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for _ in 0..mine.len() { out.push(Spot { x: 0.0, y: 0.0 }) }
+    taken.push(main)
+    for k in 0..4u64 {
+        let side = Side.nth(k)
+        for i in 0..mine.len() {
+            let m = mine[i]
+            if m.side != side { continue }
+            let r = Area { x: 0.0, y: 0.0, w: m.w, h: m.h }
+            let sideways = side == .Left || side == .Right
+            if sideways {
+                r.y = (main.y + main.h / 2.0 - m.h / 2.0).round()
+                r.x = if side == .Left { main.x } else { main.x + main.w }
+            } else {
+                r.x = (main.x + main.w / 2.0 - m.w / 2.0).round()
+                r.y = if side == .Above { main.y } else { main.y + main.h }
+            }
+            for t in taken {
+                if sideways {
+                    if t.y >= r.y + r.h || t.y + t.h <= r.y { continue }
+                    r.x = if side == .Left { r.x.min(t.x) } else { r.x.max(t.x + t.w) }
+                } else {
+                    if t.x >= r.x + r.w || t.x + t.w <= r.x { continue }
+                    r.y = if side == .Above { r.y.min(t.y) } else { r.y.max(t.y + t.h) }
+                }
+            }
+            if side == .Left { r.x -= m.w }
+            if side == .Above { r.y -= m.h }
+            out[i] = Spot { x: r.x, y: r.y }
+            taken.push(r)
+        }
+    }
+    out
+}

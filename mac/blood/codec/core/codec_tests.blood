@@ -1,0 +1,259 @@
+namespace codec
+
+// A sender and a listener with everything they need.
+priv struct Pair {
+    w: u64
+    h: u64
+    stride: u64
+    src: Vec<u8>
+    e: Encoder
+    d: Decoder
+    pic: Vec<u32>
+    rects: Vec<u32>
+    out: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn noise(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+@overflow(wrap)
+priv fn pair(w: u64, h: u64, extra: u64) -> Pair fails { std.NotFound } {
+    let stride = w * 4 + extra
+    Pair {
+        w: w, h: h, stride: stride, src: Vec.filled<u8>(stride * h, 77), e: new_encoder(w, h).get()?, d: new_decoder(w, h).get()?,
+        pic: Vec.filled<u32>((w + 3) * (h + 1), 7), rects: Vec.filled<u32>(((w + 63) / 64) * ((h + 63) / 64) * 4, 0), out: Vec.filled<u8>(w * h * 6 + 4096, 0),
+    }
+}
+
+@overflow(wrap)
+priv fn put(mut p: Pair, x: u64, y: u64, r: u64, g: u64, b: u64) {
+    let i = y * p.stride + x * 4
+    p.src[i] = (b & 255).to_u8()
+    p.src[i + 1] = (g & 255).to_u8()
+    p.src[i + 2] = (r & 255).to_u8()
+    p.src[i + 3] = (x & 255).to_u8()
+}
+
+// Paints something: 0 flat, 1 noise, 2 a soft ramp, 3 stripes, 4 a few colours, 5 letters on white.
+@overflow(wrap)
+priv fn paint(mut p: Pair, kind: u64, x0: u64, y0: u64, x1: u64, y1: u64, mut seed: u64) {
+    let c = noise(mut seed)
+    let last = 0u64
+    for y in y0..y1 { for x in x0..x1 {
+        if x >= p.w || y >= p.h { continue }
+        if kind == 0 { put(mut p, x, y, c, c >> 8, c >> 16) }
+        if kind == 1 { let v = noise(mut seed); put(mut p, x, y, v, v >> 8, v >> 16) }
+        if kind == 2 { put(mut p, x, y, x + y, x * 2 + (c & 31), y * 3) }
+        if kind == 3 { let v = if ((x + c) / 3) & 1 == 0 { 250u64 } else { 20u64 }; put(mut p, x, y, v, v, c) }
+        if kind == 4 { if noise(mut seed) % 7 == 0 { last = noise(mut seed) % 5 }; put(mut p, x, y, last * 50, last * 20 + 9, 255 - last * 3) }
+        if kind == 5 { let v = if ((x * 7 + (y / 12) * 13 + c) ^ (y * 5)) % 11 < 3 { 30u64 } else { 255u64 }; put(mut p, x, y, v, v, v) }
+    } }
+}
+
+// The packing rule turned round, on its own: every pixel there must be the source's.
+@overflow(wrap)
+priv fn exact(p: Pair) -> bool {
+    for y in 0..p.h { for x in 0..p.w {
+        let i = y * p.stride + x * 4
+        let v = p.src[i + 2].to_u32() | (p.src[i + 1].to_u32() << 8) | (p.src[i].to_u32() << 16) | 0xff000000
+        if p.pic[(y + 1) * (p.w + 3) + 2 + x] != v { return false }
+    } }
+    // The black edges stay black: they are what neighbours outside read.
+    for x in 0..p.w + 3 { if p.pic[x] != 0xff000000 { return false } }
+    for y in 0..p.h + 1 { let i = y * (p.w + 3); if p.pic[i] != 0xff000000 || p.pic[i + 1] != 0xff000000 || p.pic[i + p.w + 2] != 0xff000000 { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn send(mut p: Pair, x: u64, y: u64, w: u64, h: u64) -> u64 {
+    let all = [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()]
+    let room = p.out.len()
+    encode(mut p.e, p.src, p.stride, all, room, mut p.out)
+}
+
+priv fn hear(mut p: Pair, n: u64) -> i32 { decode(mut p.d, mut p.out[..n], mut p.pic, mut p.rects) }
+
+test "a dot costs a few bytes" {
+    let p = pair(200, 77, 0)?
+    let n = send(mut p, 0, 0, 200, 77)
+    assert n > 0
+    assert hear(mut p, n) == 2
+    assert exact(p)
+    put(mut p, 100, 10, 1, 2, 3)
+    let m = send(mut p, 64, 0, 64, 64)
+    assert m > 0 && m < 32
+    assert hear(mut p, m) == 1
+    assert p.rects[0] == 64 && p.rects[1] == 0 && p.rects[2] == 64 && p.rects[3] == 64
+    assert exact(p)
+}
+
+test "every size and every kind of content" {
+    let seed = 5u64
+    for size in [(1u64, 1u64), (2, 1), (1, 9), (7, 7), (8, 8), (9, 65), (63, 64), (64, 63), (65, 65), (130, 17), (3, 200), (257, 129)] {
+        for kind in 0..6u64 {
+            let p = pair(size.0, size.1, kind * 12)?
+            paint(mut p, kind, 0, 0, size.0, size.1, mut seed)
+            for step in 0..5u64 {
+                let n = send(mut p, 0, 0, size.0, size.1)
+                assert n > 0
+                assert hear(mut p, n) > 0
+                assert exact(p)
+                let x = noise(mut seed) % size.0
+                let y = noise(mut seed) % size.1
+                paint(mut p, (kind + step) % 6, x, y, x + 40, y + 30, mut seed)
+            }
+        }
+    }
+}
+
+// Moves the whole content by (dx, dy), new content where nothing came from.
+@overflow(wrap)
+priv fn slide(mut p: Pair, dx: i64, dy: i64) {
+    let was = p.src.clone()
+    for y in 0..p.h { for x in 0..p.w {
+        let a = x.to_i64() + dx
+        let b = y.to_i64() + dy
+        if a < 0 || b < 0 || a >= p.w.to_i64() || b >= p.h.to_i64() { continue }
+        for k in 0..4u64 { p.src[y * p.stride + x * 4 + k] = was[b.to_u64() * p.stride + a.to_u64() * 4 + k] }
+    } }
+}
+
+test "content that moves in every direction" {
+    let seed = 99u64
+    let p = pair(300, 260, 4)?
+    paint(mut p, 4, 0, 0, 300, 260, mut seed)
+    let first = send(mut p, 0, 0, 300, 260)
+    assert hear(mut p, first) > 0
+    for m in [(0i64, 3i64), (0, -3), (5, 0), (-5, 0), (1, 1), (-9, 17), (30, -20), (0, 64), (0, -100), (-1, 0)] {
+        slide(mut p, m.0, m.1)
+        let n = send(mut p, 0, 0, 300, 260)
+        assert n > 0 && n * 2 < first
+        assert hear(mut p, n) > 0
+        assert exact(p)
+    }
+}
+
+test "two parts that move apart" {
+    let seed = 7u64
+    let p = pair(400, 200, 0)?
+    paint(mut p, 4, 0, 0, 400, 200, mut seed)
+    let n = send(mut p, 0, 0, 400, 200)
+    assert hear(mut p, n) > 0
+    for step in 1..12u64 {
+        let was = p.src.clone()
+        for y in 0..200u64 { for x in 0..200u64 {
+            let a = (y * 400 + x) * 4
+            let b = (((y + step * 5) % 200) * 400 + x) * 4
+            let c = (y * 400 + x + 200) * 4
+            let d = (((y + 200 - step) % 200) * 400 + 200 + (x + 3) % 200) * 4
+            for k in 0..4u64 { p.src[a + k] = was[b + k]; p.src[c + k] = was[d + k] }
+        } }
+        n = send(mut p, 0, 0, 400, 200)
+        assert n > 0
+        assert hear(mut p, n) > 0
+        assert exact(p)
+    }
+}
+
+test "a refused message changes nothing" {
+    let seed = 3u64
+    let p = pair(200, 150, 0)?
+    paint(mut p, 5, 0, 0, 200, 150, mut seed)
+    let n = send(mut p, 0, 0, 200, 150)
+    assert hear(mut p, n) > 0
+    for round in 0..6u64 {
+        paint(mut p, 1, 0, 0, 200, 150, mut seed)
+        let all = [0u32, 0, 200, 150]
+        assert encode(mut p.e, p.src, p.stride, all, 500 + round * 700, mut p.out) == 0
+        let small = [0u8; 100]
+        assert encode(mut p.e, p.src, p.stride, all, 100000, mut small) == 0
+        paint(mut p, round % 6, 10, 10, 90, 90, mut seed)
+        let m = send(mut p, 0, 0, 200, 150)
+        assert m > 0
+        assert hear(mut p, m) > 0
+        assert exact(p)
+    }
+}
+
+test "a new listener needs a message after a reset" {
+    let seed = 3u64
+    let p = pair(100, 90, 0)?
+    paint(mut p, 4, 0, 0, 100, 90, mut seed)
+    let n = send(mut p, 0, 0, 100, 90)
+    assert hear(mut p, n) > 0
+    put(mut p, 5, 5, 1, 1, 1)
+    n = send(mut p, 0, 0, 100, 90)
+    p.d = new_decoder(100, 90).get()?
+    assert hear(mut p, n) == -1
+    reset(mut p.e)
+    n = send(mut p, 0, 0, 100, 90)
+    assert hear(mut p, n) > 0
+    assert exact(p)
+}
+
+test "wrong arguments are refused" {
+    assert new_encoder(0, 5).is_none() && new_encoder(5, 0).is_none() && new_encoder(4097, 5).is_none() && new_decoder(5, 4097).is_none()
+    let p = pair(64, 64, 0)?
+    let all = [0u32, 0, 64, 64]
+    assert encode(mut p.e, p.src, 255, all, 10000, mut p.out) == 0
+    assert encode(mut p.e, p.src[..64 * 64 * 4 - 1], 256, all, 10000, mut p.out) == 0
+    assert encode(mut p.e, p.src, std.u64.MAX, all, 10000, mut p.out) == 0
+    let far = [0xffffffffu32, 0xffffffff, 0xffffffff, 0xffffffff, 60, 60, 0xffffffff, 0xffffffff, 1]
+    let n = encode(mut p.e, p.src, 256, far, 10000, mut p.out)
+    assert n > 0
+    assert decode(mut p.d, mut p.out[..n], mut p.pic[..100], mut p.rects) == -1
+    assert decode(mut p.d, mut p.out[..n], mut p.pic, mut p.rects[..3]) == -1
+    assert hear(mut p, n) == 1
+    assert exact(p)
+}
+
+test "damaged messages never do harm" {
+    let seed = 1234u64
+    let refused = 0u64
+    for round in 0..400u64 {
+        let w = 1 + noise(mut seed) % 150
+        let h = 1 + noise(mut seed) % 150
+        let p = pair(w, h, 0)?
+        paint(mut p, round % 6, 0, 0, w, h, mut seed)
+        let n = send(mut p, 0, 0, w, h)
+        if round % 3 != 0 {
+            assert hear(mut p, n) > 0
+            slide(mut p, 2, 3)
+            paint(mut p, (round / 6) % 6, 0, 0, 30, 30, mut seed)
+            n = send(mut p, 0, 0, w, h)
+        }
+        let how = noise(mut seed) % 4
+        if how == 0 { n = noise(mut seed) % n }
+        if how == 1 { for _ in 0..3u64 { p.out[noise(mut seed) % n] = (noise(mut seed) & 255).to_u8() } }
+        if how == 2 { for i in noise(mut seed) % n..n { p.out[i] = (noise(mut seed) & 255).to_u8() } }
+        if how == 3 { let i = noise(mut seed) % n; p.out[i] = p.out[i] ^ 16 }
+        if hear(mut p, n) < 0 {
+            refused += 1
+            assert hear(mut p, 0) == -1
+        }
+        // Whatever happened, a fresh start puts it right.
+        reset(mut p.e)
+        n = send(mut p, 0, 0, w, h)
+        assert hear(mut p, n) > 0
+        assert exact(p)
+    }
+    assert refused > 200
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn quiet(mut p: Pair, n: u64) -> u64 {
+    let m = send(mut p, 0, 0, p.w, p.h)
+    if hear(mut p, m) > 0 { m + n } else { 0 }
+}
+
+test "no allocation after the start" {
+    let seed = 8u64
+    let p = pair(200, 200, 0)?
+    for kind in 0..6u64 {
+        paint(mut p, kind, 0, 0, 200, 150, mut seed)
+        assert quiet(mut p, kind) > 0
+    }
+}

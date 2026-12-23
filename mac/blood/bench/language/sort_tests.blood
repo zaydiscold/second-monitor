@@ -1,0 +1,14 @@
+namespace repro
+
+test "count allocations sorting a skewed histogram" {
+    let leaves = [0u32; 256]
+    for i in 0..256u64 {
+        let weight = if i == 127 { 4096u32 } else { 1u32 }
+        leaves[i] = (weight << 9) | i.to_u32()
+    }
+    let start = std.perf.heap_allocs()
+    std.slice.sort_u32(mut leaves)
+    let delta = std.perf.heap_allocs() - start
+    assert delta == 1
+    assert leaves[255] == (4096u32 << 9) + 127
+}

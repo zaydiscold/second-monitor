@@ -2,7 +2,8 @@ import CoreMedia
 import VideoToolbox
 
 /// The Mac's hardware H.264 encoder, set up so that every picture that goes
-/// in comes straight out again.
+/// in comes straight out again. All programs share that hardware, and when
+/// they keep it busy a picture can take seconds.
 final class VideoEncoder {
     struct Output {
         let data: Data       // Annex B, with parameter sets on key frames
@@ -13,6 +14,9 @@ final class VideoEncoder {
     private var session: VTCompressionSession?
     private let queue: DispatchQueue
     private var count: Int64 = 0
+
+    /// For the benchmark: SM_STALL_MS makes the hardware sit on every 150th picture.
+    private static let stall = (Double(ProcessInfo.processInfo.environment["SM_STALL_MS"] ?? "") ?? 0) / 1000
 
     /// `kinds` counts down from the best encoder to whatever this Mac has: Apple
     /// silicon takes the first, older Intel Macs may not.
@@ -56,23 +60,41 @@ final class VideoEncoder {
 
     func setBitrate(_ bits: Int) { set(kVTCompressionPropertyKey_AverageBitRate, bits) }
 
-    /// `done` runs on the queue; nil means the encoder skipped this picture.
-    func encode(_ buffer: CVPixelBuffer, key: Bool, done: @escaping (Output?) -> Void) {
+    /// The finest quantiser to use, 1 to 51. Without it the encoder spends
+    /// whatever the bitrate allows, several times more for hardly a difference.
+    func setDetail(_ finest: Int) { set(kVTCompressionPropertyKey_MinAllowedFrameQP, finest) }
+
+    /// Below this many bits a second the encoder leaves out pictures.
+    static func leastBitrate(width: Int, height: Int, fps: Int) -> Int { Int(Double(width * height * fps) * 0.045) }
+
+    /// The first encoder of a process takes 0.3 s to make, later ones a few ms.
+    static func wake() {
+        _ = try? VideoEncoder(width: 1280, height: 800, fps: 60, bitrate: 8_000_000, queue: DispatchQueue(label: "second-monitor.wake"))
+    }
+
+    deinit { stop() }
+
+    /// `quantiser` sets the quality of this picture. `done` runs on the queue;
+    /// nil means the encoder skipped it.
+    func encode(_ buffer: CVPixelBuffer, key: Bool, quantiser: Int? = nil, done: @escaping (Output?) -> Void) {
         guard let session else { return done(nil) }
         count += 1
-        let options = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        var options: [CFString: Any] = [:]
+        if key { options[kVTEncodeFrameOptionKey_ForceKeyFrame] = true }
+        if let quantiser { options[kVTEncodeFrameOptionKey_BaseFrameQP] = quantiser }
         let time = CMTime(value: Int64(Clock.now * 1000), timescale: 1_000_000)
+        let late = count % 150 == 0 ? Self.stall : 0
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: buffer, presentationTimeStamp: time, duration: .invalid,
-            frameProperties: options, infoFlagsOut: nil
+            frameProperties: options.isEmpty ? nil : options as CFDictionary, infoFlagsOut: nil
         ) { [queue] status, _, sample in
             let out = status == noErr ? sample.flatMap(Self.unpack) : nil
-            queue.async { done(out) }
+            if late > 0 { queue.asyncAfter(deadline: .now() + late) { done(out) } } else { queue.async { done(out) } }
         }
         if status != noErr { queue.async { done(nil) } }
     }
 
-    static func unpack(_ sample: CMSampleBuffer) -> Output? {
+    private static func unpack(_ sample: CMSampleBuffer) -> Output? {
         guard let block = CMSampleBufferGetDataBuffer(sample),
               let format = CMSampleBufferGetFormatDescription(sample) else { return nil }
         let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)

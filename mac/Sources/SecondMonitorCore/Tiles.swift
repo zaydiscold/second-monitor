@@ -1,4 +1,5 @@
 import Accelerate
+import CBloodTiles
 import Compression
 import CoreVideo
 import Foundation
@@ -92,7 +93,50 @@ enum TilePacker {
     }
 
     /// Raw deflate of R,G,B,255, which is what a browser canvas takes.
-    private static func exact(_ at: UnsafeMutableRawPointer, _ stride: Int, _ r: TileRect) -> Data {
+    static func exact(_ at: UnsafeMutableRawPointer, _ stride: Int, _ r: TileRect) -> Data {
+        #if BLOOD
+        if !plain, let z = blood(at, stride, r) { return z }
+        #endif
+        return apple(at, stride, r)
+    }
+
+    #if BLOOD
+    /// For comparing the two: SM_PACKER=apple leaves the Blood packer out.
+    private static let plain = ProcessInfo.processInfo.environment["SM_PACKER"] == "apple"
+    private static let scratch = 1 << 20
+
+    /// The packer in blood/tiles. It knows a tile is rows of pixels.
+    static func blood(_ at: UnsafeMutableRawPointer, _ stride: Int, _ r: TileRect) -> Data? {
+        let size = r.w * r.h * 4, room = size + size / 100 + 256
+        let work = Workspace.mine(scratch + room)
+        let n = Int(sm_pack(at.assumingMemoryBound(to: UInt8.self), stride * (r.h - 1) + r.w * 4,
+                            UInt64(stride), UInt64(r.w), UInt64(r.h),
+                            work, scratch, work + scratch, room))
+        return n > 0 && n <= room ? Data(bytes: work + scratch, count: n) : nil
+    }
+
+    /// Memory each thread keeps, so packing a tile allocates nothing but its result.
+    private final class Workspace {
+        private static let key = "dev.zaydk.SecondMonitor.tiles"
+        private var room = 0
+        private var base = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        deinit { base.deallocate() }
+
+        static func mine(_ need: Int) -> UnsafeMutablePointer<UInt8> {
+            let all = Thread.current.threadDictionary
+            let w = all[key] as? Workspace ?? Workspace()
+            if w.room < need {
+                w.base.deallocate()
+                w.base = .allocate(capacity: need)
+                w.room = need
+                all[key] = w
+            }
+            return w.base
+        }
+    }
+    #endif
+
+    static func apple(_ at: UnsafeMutableRawPointer, _ stride: Int, _ r: TileRect) -> Data {
         let size = r.w * r.h * 4
         let raw = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
         defer { raw.deallocate() }

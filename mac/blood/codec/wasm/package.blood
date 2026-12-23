@@ -1,0 +1,6 @@
+Package {
+    name: "codec_wasm"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["codec_*"] }
+    deps: [Dep { name: "codec", source: .Path { path: "../core" } }]
+}

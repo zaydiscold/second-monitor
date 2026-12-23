@@ -1,0 +1,36 @@
+namespace tiles
+
+@overflow(wrap)
+priv fn stored(raw: [u8], mut out: [u8]) -> u64 {
+    let n = raw.len()
+    if out.len() < n + (n + 65534) / 65535 * 5 { return 0 }
+    let pos = 0u64
+    let at = 0u64
+    while pos < n {
+        let k = if n - pos > 65535 { 65535u64 } else { n - pos }
+        out[at] = if pos + k == n { 1u8 } else { 0u8 }
+        std.bytes.store_u32_le_slice(mut out, at + 1, (k | ((65535 - k) << 16)).to_u32())
+        let copied = std.slice.copy_bytes(mut out[at + 5..], raw[pos..pos + k])
+        at += copied + 5
+        pos += k
+    }
+    at
+}
+
+@export("sm_pack")
+pub fn sm_pack(src: [u8], stride: u64, w: u64, h: u64, mut scratch: [u8], mut out: [u8]) -> u64 {
+    pack(src, stride, w, h, mut scratch, mut out)
+}
+
+pub fn pack(src: [u8], stride: u64, w: u64, h: u64, mut scratch: [u8], mut out: [u8]) -> u64 {
+    if w == 0 || h == 0 || w > 2048 || h > 120 { return 0 }
+    let row = w * 4
+    let n = row * h
+    if stride < row || src.len() < row || scratch.len() < n || out.len() == 0 { return 0 }
+    // Check the last row without multiplying an untrusted stride.
+    if h > 1 && stride > (src.len() - row) / (h - 1) { return 0 }
+    convert(src, stride, row, h, mut scratch)
+    // Up to 65536 pixels. At most one eight-byte token per pixel.
+    if n > 262144 || scratch.len() < 3 * n + 8 { return stored(scratch[..n], mut out) }
+    parse(mut scratch, n, row, mut out)
+}

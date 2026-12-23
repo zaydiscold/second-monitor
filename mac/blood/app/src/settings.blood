@@ -1,0 +1,133 @@
+/// What is remembered between runs, in the same files as the Swift version.
+namespace app
+
+@derive(Eq) pub struct Seat { key: str, side: Side, serial: u64 }
+pub struct Settings {
+    folder: str
+    port: u64 = 7443
+    side: Side = .Left            // for a computer seen for the first time
+    /// Every screen there has been, by the secret of its computer. The number
+    /// is what macOS knows it by, so windows find their way back.
+    screens: Vec<Seat>
+    /// Desktop scale by screen and the other computer's display, such as "1 1280x800".
+    scales: Vec<(str, f64)>
+    /// Also serve http on port + 1, for browsers that may not skip the
+    /// certificate warning. Not encrypted, so off by default.
+    plain: bool = false
+    /// SHA-256 of the secrets of computers allowed to connect, with names.
+    paired: Vec<(str, str)>
+}
+
+pub fn Settings.load(folder: str) -> Settings needs { std.sys.Fs } {
+    let s = Settings { folder: folder.clone(), screens: [], scales: [], paired: [] }
+    let _ = try std.sys.Fs.create_dir_mode(folder, 0x1C0)   // 0700; its parent is always there
+    let text = std.sys.Fs.read("$folder/settings.json") ?? []
+    let v = std.json.Value.parse_bytes(text) ?? std.json.Value.Null
+    if v.get_view("port") is .Some(x) { s.port = std.num.clamp(x.as_u64() ?? 7443, 1, 65534) }
+    if v.get_view("side") is .Some(x) { s.side = Side.parse(x.as_str() ?? "left") }
+    if v.get_view("plain") is .Some(x) { s.plain = x.as_bool() ?? false }
+    if v.get_view("screens") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let serial = (values[i].get("serial") ?? std.json.Value.Null).as_u64() ?? 0
+            let side = (values[i].get("side") ?? std.json.Value.Null).as_str() ?? "left"
+            if serial > 0 { s.screens.push(Seat { key: keys[i].clone(), side: Side.parse(side), serial }) }
+        }
+    }
+    if v.get_view("scales") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { s.scales.push((keys[i].clone(), values[i].as_f64() ?? 1.0)) }
+    }
+    if v.get_view("paired") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { s.paired.push((keys[i].clone(), values[i].as_str() ?? "")) }
+    }
+    s
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Fs } {
+    let paired: Vec<str> = []
+    for p in s.paired { paired.push("${std.json.encode(p.0)}:${std.json.encode(p.1)}") }
+    let scales: Vec<str> = []
+    for p in s.scales { scales.push("${std.json.encode(p.0)}:${p.1}") }
+    let screens: Vec<str> = []
+    for p in s.screens { screens.push("${std.json.encode(p.key)}:{\"serial\":${p.serial},\"side\":\"${p.side.name()}\"}") }
+    let text = "{\"paired\":{${std.text.join(paired, ",")}},\"plain\":${s.plain},\"port\":${s.port},\"scales\":{${std.text.join(scales, ",")}},\"screens\":{${std.text.join(screens, ",")}},\"side\":\"${s.side.name()}\"}"
+    let nice = std.json.format_pretty(text) ?? text
+    private_file("${s.folder}/settings.json", std.bytes.of_str(nice))
+}
+
+/// Written whole or not at all, and readable by nobody else.
+pub fn private_file(path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let temp = "$path.new"
+    let _ = try std.sys.Fs.remove(temp)
+    let done = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0x180)?   // 0600
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if done { let _ = try std.sys.Fs.rename(temp, path) }
+}
+
+/// `busy`: numbers still on a desktop, though perhaps forgotten here.
+pub fn Settings.seat(mut s: Settings, key: str, busy: [u64]) -> (u64, Side) {
+    for x in s.screens { if x.key == key { return (x.serial, x.side) } }
+    let n = 1u64
+    loop {
+        let used = false
+        for b in busy { if b == n { used = true } }
+        for x in s.screens { if x.serial == n { used = true } }
+        if !used { break }
+        n += 1
+    }
+    s.screens.push(Seat { key: key.clone(), side: s.side, serial: n })
+    (n, s.side)
+}
+pub fn Settings.scale(s: Settings, serial: u64, display: str) -> Option<f64> {
+    let key = "$serial $display"
+    for x in s.scales { if x.0 == key { return .Some(x.1) } }
+    .None
+}
+pub fn Settings.set_scale(mut s: Settings, serial: u64, display: str, scale: f64) {
+    let key = "$serial $display"
+    for i in 0..s.scales.len() { if s.scales[i].0 == key { s.scales[i].1 = scale ; return } }
+    s.scales.push((move key, scale))
+}
+pub fn Settings.knows(s: Settings, hash: str) -> bool {
+    for x in s.paired { if x.0 == hash { return true } }
+    false
+}
+
+pub fn hash(token: str) -> str { std.enc.hex_32(std.crypto.sha256(token)) }
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(n)?) }
+
+/// The self-signed certificate that keeps the picture private on Wi-Fi, and
+/// its password. Made on first use, or again with `fresh`.
+pub fn certificate(folder: str, fresh: bool) -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let p12 = "$folder/identity.p12"
+    let secret = "$folder/identity.key"
+    let made = std.sys.Fs.read(p12) ?? []
+    if made.len() == 0 || fresh {
+        let word = random_hex(24) ?? ""
+        if word == "" { return .None }
+        private_file(secret, std.bytes.of_str(word))
+        let key = "$folder/tmp.key"
+        let crt = "$folder/tmp.crt"
+        let good = openssl(["req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes", "-days", "3650", "-subj", "/CN=Second Monitor",
+                "-addext", "subjectAltName=DNS:localhost", "-addext", "extendedKeyUsage=serverAuth", "-keyout", key.clone(), "-out", crt.clone()])
+            && openssl(["pkcs12", "-export", "-inkey", key.clone(), "-in", crt.clone(), "-passout", "file:$secret", "-out", p12.clone()])
+        let _ = try std.sys.Fs.remove(key)
+        let _ = try std.sys.Fs.remove(crt)
+        if !good { return .None }
+        made = std.sys.Fs.read(p12) ?? []
+        private_file(p12, made)
+    }
+    let password = std.sys.Fs.read(secret) ?? []
+    if made.len() == 0 || password.len() == 0 { .None } else { .Some((move made, move password)) }
+}
+
+priv fn openssl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/openssl")
+    for a in args { std.sys.arg(mut c, a) }
+    let done: Option<std.sys.Output> = try std.sys.Process.run(c)
+    done.is_some()
+}
